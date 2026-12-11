@@ -1,0 +1,194 @@
+using System.Numerics;
+
+internal static unsafe partial class Program
+{
+    private struct CampaignLeftGrip
+    {
+        public const uint Nanovision = 0x0002;
+        public const uint ThrowGrenade = 0x80000;
+        private bool ready, consumesGrip, holdingGrenade;
+        private uint pulse;
+        private long pulseUntil;
+
+        public bool ConsumesGrip => consumesGrip;
+        public bool HoldingGrenade => holdingGrenade;
+        public uint Buttons(long now) => now < pulseUntil ? pulse : 0;
+
+        public void Update(ButtonState grip, Pose? head, Pose? hand, bool enabled, bool supporting, long now,
+            bool grenadesAvailable = true, Quaternion? bodyHeading = null, VrFitProfile fit = null)
+        {
+            if (!enabled || grip.Active == 0 || head is not Pose hmd || hand is not Pose controller)
+            {
+                ready = holdingGrenade = consumesGrip = false;
+                pulseUntil = 0;
+                return;
+            }
+
+            if (grip.Pressed == 0)
+            {
+                if (holdingGrenade && grenadesAvailable) Emit(ThrowGrenade, now);
+                ready = true;
+                holdingGrenade = consumesGrip = false;
+            }
+            else if (ready)
+            {
+                ready = false;
+                if (supporting) return;
+                var headHeading = new Quaternion(hmd.Qx, hmd.Qy, hmd.Qz, hmd.Qw);
+                Vector3 offset = LevelOffset(hmd, controller, headHeading);
+                if (offset.X is >= -0.32f and <= -0.10f && MathF.Abs(offset.Z) <= 0.14f &&
+                    offset.Y is >= -0.09f and <= 0.16f)
+                {
+                    consumesGrip = true;
+                    Emit(Nanovision, now);
+                }
+                else if (grenadesAvailable)
+                {
+                    Vector3 hip = bodyHeading is Quaternion body ? LevelOffset(hmd, controller, body) : offset;
+                    float drop = BeltDrop(fit);
+                    if (InBeltReach(hip, drop))
+                    {
+                        holdingGrenade = consumesGrip = true;
+                        Console.WriteLine("Quest left grip picked up a belt grenade.");
+                    }
+                    else if (hip.X < -0.05f && MathF.Abs(hip.Y + drop) <= 0.3f)
+                        Console.WriteLine($"Quest grip near belt missed at ({hip.X:F2}, {hip.Y:F2}, {hip.Z:F2}) m.");
+                }
+            }
+        }
+
+        private static float BeltDrop(VrFitProfile fit)
+        {
+            if (fit?.Seated == true) return 0.54f;
+            return fit is { StandingEyeCm: > 0 }
+                ? Math.Clamp(fit.StandingEyeCm * 0.0042f, 0.48f, 0.84f)
+                : 0.66f;
+        }
+
+        private static bool InBeltReach(Vector3 offset, float drop)
+        {
+            if (offset.X > -0.085f) return false;
+            var distance = (offset - new Vector3(-0.27f, -drop, 0.03f)) / new Vector3(0.24f, 0.22f, 0.28f);
+            return distance.LengthSquared() <= 1f;
+        }
+
+        private static Vector3 LevelOffset(Pose head, Pose hand, Quaternion heading)
+        {
+            Vector3 right = Vector3.Transform(Vector3.UnitX, heading);
+            var levelRight = new Vector2(right.X, right.Z);
+            if (levelRight.LengthSquared() < 0.25f) return new Vector3(float.NaN);
+            levelRight = Vector2.Normalize(levelRight);
+            var horizontal = new Vector2(hand.X - head.X, hand.Z - head.Z);
+            return new(Vector2.Dot(horizontal, levelRight), hand.Y - head.Y,
+                Vector2.Dot(horizontal, new Vector2(levelRight.Y, -levelRight.X)));
+        }
+
+        private void Emit(uint action, long now)
+        {
+            pulse = action;
+            pulseUntil = now + 100;
+            Console.WriteLine(action == Nanovision ? "Quest left grip sent Nanovision input." :
+                "Quest released a grenade from the belt.");
+        }
+    }
+
+    private static void VerifyCampaignHandGestures()
+    {
+        Pose head = new() { Qw = 1 };
+        Pose temple = new() { X = -0.20f, Qw = 1 };
+        Pose belt = new() { X = -0.24f, Y = -0.66f, Z = -0.03f, Qw = 1 };
+        Pose forward = new() { X = -0.25f, Y = -0.2f, Z = -0.35f, Qw = 1 };
+        ButtonState open = new() { Active = 1 };
+        ButtonState closed = new() { Active = 1, Pressed = 1 };
+
+        CampaignLeftGrip grip = default;
+        grip.Update(open, head, temple, true, false, 100);
+        grip.Update(closed, head, temple, true, false, 120);
+        if (!grip.ConsumesGrip || grip.Buttons(120) != CampaignLeftGrip.Nanovision)
+            throw new InvalidOperationException("A free grip at the temple did not toggle Nanovision.");
+        grip.Update(closed, head, temple, true, false, 250);
+        if (grip.Buttons(250) != 0) throw new InvalidOperationException("A held grip repeated Nanovision.");
+        grip.Update(open, head, belt, true, false, 280);
+        grip.Update(closed, head, belt, true, false, 300);
+        grip.Update(closed, head, forward, true, false, 475);
+        if (!grip.ConsumesGrip || grip.Buttons(475) != 0)
+            throw new InvalidOperationException("The grenade did not stay in the grip until release.");
+        grip.Update(open, head, forward, true, false, 500);
+        if (grip.ConsumesGrip || grip.Buttons(500) != CampaignLeftGrip.ThrowGrenade)
+            throw new InvalidOperationException("A belt grab and release did not send the throw action.");
+
+        grip.Update(closed, head, belt, true, false, 640);
+        grip.Update(closed, head, null, true, false, 660);
+        grip.Update(open, head, forward, true, false, 700);
+        if (grip.Buttons(700) != 0) throw new InvalidOperationException("Losing tracking armed a grenade throw.");
+        grip.Update(closed, head, temple, true, true, 720);
+        if (grip.ConsumesGrip || grip.Buttons(720) != 0)
+            throw new InvalidOperationException("The temple gesture took over from an occupied foregrip.");
+        grip.Update(open, head, forward, true, false, 760);
+        grip.Update(closed, head, forward, true, false, 780);
+        if (grip.ConsumesGrip || grip.Buttons(780) != 0)
+            throw new InvalidOperationException("A normal interact grip was consumed by a gesture.");
+        grip.Update(open, head, belt, true, false, 800, false);
+        grip.Update(closed, head, belt, true, false, 820, false);
+        grip.Update(open, head, belt, true, false, 840, false);
+        if (grip.ConsumesGrip || grip.Buttons(840) != 0)
+            throw new InvalidOperationException("An empty inventory consumed the belt grip.");
+
+        var turned = Quaternion.CreateFromAxisAngle(Vector3.UnitY, MathF.PI / 2);
+        Pose lookingAside = head with { Qy = turned.Y, Qw = turned.W };
+        Pose outsideOldBelt = belt with { X = -0.42f, Y = -0.75f, Z = -0.12f };
+        CampaignLeftGrip widerBelt = default;
+        widerBelt.Update(open, lookingAside, outsideOldBelt, true, false, 865, bodyHeading: Quaternion.Identity);
+        widerBelt.Update(closed, lookingAside, outsideOldBelt, true, false, 880, bodyHeading: Quaternion.Identity);
+        if (!widerBelt.HoldingGrenade)
+            throw new InvalidOperationException("Looking sideways moved the belt away from the left hip.");
+        widerBelt.Update(open, lookingAside, forward, true, false, 895, bodyHeading: Quaternion.Identity);
+        if (widerBelt.Buttons(895) != CampaignLeftGrip.ThrowGrenade)
+            throw new InvalidOperationException("The wider belt grab did not release a grenade.");
+        Pose oppositeHip = outsideOldBelt with { X = 0.32f };
+        widerBelt.Update(closed, lookingAside, oppositeHip, true, false, 910, bodyHeading: Quaternion.Identity);
+        if (widerBelt.HoldingGrenade)
+            throw new InvalidOperationException("Turning the head let the right hip grab the left belt.");
+
+        CampaignLeftGrip seatedBelt = default;
+        Pose seatedHip = belt with { X = -0.35f, Y = -0.43f };
+        seatedBelt.Update(open, head, seatedHip, true, false, 930, fit: new VrFitProfile(Seated: true));
+        seatedBelt.Update(closed, head, seatedHip, true, false, 950, fit: new VrFitProfile(Seated: true));
+        if (!seatedBelt.HoldingGrenade)
+            throw new InvalidOperationException("The belt did not fit the seated pose.");
+
+        Pose rifle = new() { X = 0.2f, Y = -0.25f, Z = -0.4f, Qw = 1 };
+        WeaponSupport foregrip = new(1, new Vector3(-0.05f, 0.04f, -0.26f), SupportStyle.Foregrip);
+        RifleSupportGrip support = default;
+        foreach (var (stocked, prompt) in new[] { (false, false), (true, false), (true, true) })
+        {
+            grip = default;
+            support.Update(open, rifle, belt, foregrip);
+            grip.Update(open, head, belt, true, false, 960, stocked);
+            support.Update(closed, rifle, belt, foregrip, canInteract: prompt);
+            grip.Update(closed, head, belt, true, support.IsSupporting || support.IsInteracting, 970, stocked);
+            bool expectGrenade = stocked && !prompt;
+            if (support.IsSupporting || support.IsInteracting != prompt || grip.HoldingGrenade != expectGrenade)
+                throw new InvalidOperationException("The belt reach did not respect inventory and the active world prompt.");
+            support.Update(open, rifle, forward, foregrip);
+            grip.Update(open, head, forward, true, false, 980, stocked);
+            if ((grip.Buttons(980) == CampaignLeftGrip.ThrowGrenade) != expectGrenade)
+                throw new InvalidOperationException("A release at the belt threw with the wrong inventory state.");
+        }
+
+        CampaignPunch punch = default;
+        Pose hand = new() { Z = -0.18f, Qw = 1 };
+        if (punch.Update(head, hand, true, 1000)) throw new InvalidOperationException("The first tracked hand sample triggered melee.");
+        hand.Z -= 0.045f;
+        if (!punch.Update(head, hand, true, 1020)) throw new InvalidOperationException("A forward closed-fist motion did not trigger melee.");
+        hand.Z -= 0.045f;
+        if (punch.Update(head, hand, true, 1040)) throw new InvalidOperationException("One punch triggered twice.");
+        hand.Z += 0.04f;
+        punch.Update(head, hand, true, 1060);
+        hand.Z -= 0.045f;
+        if (!punch.Update(head, hand, true, 1080)) throw new InvalidOperationException("Retracting the fist did not rearm melee.");
+        hand.Z -= 0.045f;
+        if (punch.Update(head, hand, false, 1100)) throw new InvalidOperationException("An open hand triggered melee.");
+        Console.WriteLine("Temple grip, stocked and empty belt with a rifle equipped, interaction, tracking-loss cancellation, and fist motion passed.");
+    }
+}

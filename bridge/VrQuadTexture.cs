@@ -1,0 +1,82 @@
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
+
+internal static unsafe partial class Program
+{
+    private sealed class VrQuadTexture : IDisposable
+    {
+        private readonly nint instance, context, chain;
+        private readonly SwapImage[] images;
+        private readonly byte[] pixels;
+        private readonly int width, height;
+        private readonly bool rgba;
+
+        public VrQuadTexture(nint instance, nint session, nint context, int width, int height)
+        {
+            this.instance = instance;
+            this.context = context;
+            this.width = width;
+            this.height = height;
+            pixels = new byte[width * height * 4];
+            chain = CreateTestSwapchain(instance, session, (uint)width, (uint)height, false, out long format);
+            rgba = format is 28 or 29;
+            try
+            {
+                Check(xrEnumerateSwapchainImages(chain, 0, out uint count, null), "Count VR layer images", instance);
+                if (count is 0 or > 64) throw new InvalidOperationException("Invalid VR layer image count.");
+                images = new SwapImage[count];
+                for (int i = 0; i < images.Length; ++i) images[i].Type = 1000027001;
+                fixed (SwapImage* target = images)
+                    Check(xrEnumerateSwapchainImages(chain, count, out count, target), "Find VR layer images", instance);
+            }
+            catch
+            {
+                xrDestroySwapchain(chain);
+                throw;
+            }
+        }
+
+        public void Upload(Bitmap image, int opacity = 100)
+        {
+            var bits = image.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            try
+            {
+                for (int y = 0; y < height; ++y)
+                    Marshal.Copy(bits.Scan0 + y * bits.Stride, pixels, y * width * 4, width * 4);
+            }
+            finally { image.UnlockBits(bits); }
+            if (opacity < 100)
+                for (int i = 3; i < pixels.Length; i += 4)
+                    pixels[i] = (byte)((pixels[i] * opacity + 50) / 100);
+            if (rgba)
+                for (int i = 0; i < pixels.Length; i += 4)
+                    (pixels[i], pixels[i + 2]) = (pixels[i + 2], pixels[i]);
+
+            FrameInfo acquire = new() { Type = 55 };
+            Check(xrAcquireSwapchainImage(chain, &acquire, out uint index), "Acquire VR layer image", instance);
+            WaitImage wait = new() { Type = 56, Timeout = long.MaxValue };
+            Check(xrWaitSwapchainImage(chain, &wait), "Wait for VR layer image", instance);
+            try
+            {
+                var update = (delegate* unmanaged<nint, nint, uint, nint, nint, uint, uint, void>)(*(nint**)context)[48];
+                fixed (byte* data = pixels)
+                    update(context, images[index].Texture, 0, 0, (nint)data, (uint)(width * 4), 0);
+            }
+            finally
+            {
+                FrameInfo release = new() { Type = 57 };
+                Check(xrReleaseSwapchainImage(chain, &release), "Release VR layer image", instance);
+            }
+        }
+
+        public Quad Place(nint space, Pose pose, float widthMeters, float heightMeters) => new()
+        {
+            Type = 36, Flags = 0x2 | 0x4, Space = space, Eye = 0, Pose = pose,
+            Width = widthMeters, Height = heightMeters,
+            Image = new SubImage { Swapchain = chain, Width = width, Height = height }
+        };
+
+        public void Dispose() => xrDestroySwapchain(chain);
+    }
+}

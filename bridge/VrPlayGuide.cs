@@ -1,0 +1,122 @@
+using System.Drawing;
+
+internal static unsafe partial class Program
+{
+    private static class VrPlayGuide
+    {
+        private sealed record Tip(string Title, string RussianTitle, string Text, string RussianText);
+        private sealed record Topic(string Title, string RussianTitle, params Tip[] Tips);
+
+        private static readonly Rectangle Previous = new(624, 648, 185, 47);
+        private static readonly Rectangle Next = new(820, 648, 286, 47);
+        private const int PreviousHit = 30, NextHit = 31;
+
+        private static readonly Topic[] Topics =
+        {
+            new("Getting started", "Первые шаги",
+                new("Move and look", "Ходьба и обзор",
+                    "Use the left stick to move and the right stick to turn. Look around naturally with your head.",
+                    "Левый стик — ходьба, правый — поворот. Для обзора поворачивайте голову."),
+                new("Jump and crouch", "Прыжок и присед",
+                    "Flick the turn stick up to jump or down to crouch. Physical crouch also works when enabled.",
+                    "Толкните стик поворота вверх для прыжка или вниз для приседа. Можно приседать телом."),
+                new("Sprint", "Бег",
+                    "Hold the rifle with both hands, lower it, and move to sprint. Raise it to return to normal speed.",
+                    "Держите оружие двумя руками, опустите его и двигайтесь. Поднимите оружие, чтобы замедлиться."),
+                new("Pause and calibrate", "Пауза и калибровка",
+                    "Tap Y to pause. Point with your right hand and squeeze its trigger. Set your height and reach under Fit.",
+                    "Нажмите Y для паузы. Укажите правой рукой и нажмите курок. Рост и размах рук — в калибровке.")),
+            new("Weapons and optics", "Оружие и прицелы",
+                new("Hold, aim and fire", "Хват, прицел и огонь",
+                    "Squeeze Left Grip close to the foregrip. Right Trigger fires. Left Trigger aims or zooms.",
+                    "Сожмите левый хват рядом с цевьём. Правый курок — огонь, левый — прицел или зум."),
+                new("Reload and attachments", "Перезарядка и обвесы",
+                    "Tap A to reload. Hold A for Weapon Setup. Point and use Right Trigger. Click the right stick to close.",
+                    "Нажмите A для перезарядки. Удерживайте A для обвесов. Выбирайте правым курком. Правый стик — выход."),
+                new("Cycle weapons and explosives", "Смена оружия и взрывчатки",
+                    "Tap B for the next weapon. Hold B for explosives. Click the right stick to change the firing mode.",
+                    "Нажмите B для смены оружия. Удерживайте B для взрывчатки. Нажмите правый стик для смены режима огня."),
+                new("Use a scope", "Оптический прицел",
+                    "Raise the scope to your eye and squeeze Left Trigger. Move away from the scope to return to the normal view.",
+                    "Поднесите прицел к глазу и нажмите левый курок. Отведите оружие, чтобы вернуться к обычному виду.")),
+            new("Nanosuit and modules", "Нанокостюм и модули",
+                new("Open the suit selector", "Выбор режима костюма",
+                    "Hold the left stick click. Move your left hand toward the choice, then release the stick to confirm.",
+                    "Удерживайте нажатым левый стик. Двиньте левую руку к нужному значку и отпустите стик."),
+                new("Choose a mode", "Выбор режима",
+                    "Move left for Armor, down and right for Cloak, or up for Suit Modules. Tap the stick for Armor.",
+                    "Влево — броня, вниз-вправо — маскировка, вверх — модули. Короткое нажатие включает броню."),
+                new("Buy and change modules", "Покупка и смена модулей",
+                    "Collect Nano Catalyst. Point at a module and use Right Trigger to buy or equip it. An equipped module is active.",
+                    "Собирайте нанокатализатор. Выберите модуль правым курком, чтобы купить или установить его."),
+                new("Close the modules panel", "Выход из меню модулей",
+                    "Click the left stick or select Close with the pointer and Right Trigger.",
+                    "Нажмите левый стик или выберите «Закрыть» указателем и правым курком.")),
+            new("Interactions and grenades", "Действия и гранаты",
+                new("Pick up and use", "Подбор и взаимодействие",
+                    "Follow the prompt and squeeze Left Grip. Move your hand away from the foregrip to free it for interaction.",
+                    "Следуйте подсказке и сожмите левый хват. Отведите руку от цевья перед взаимодействием."),
+                new("Grab and throw a grenade", "Захват и бросок гранаты",
+                    "With grenades in stock, squeeze Left Grip at your left hip. Swing your hand and release the grip to throw.",
+                    "Если есть гранаты, сожмите левый хват у левого бедра. Взмахните рукой и отпустите хват для броска."),
+                new("Visor and Nanovision", "Визор и нановидение",
+                    "Press X for the visor. Left Trigger zooms and Right Trigger tags. Squeeze Left Grip near your left temple for Nanovision.",
+                    "X — визор. Левый курок — зум, правый — метка. Для нановидения сожмите хват у левого виска."),
+                new("Melee", "Ближний бой",
+                    "Swing a free fist to punch. Follow the prompt for kicks, heavy objects and contextual actions.",
+                    "Для удара взмахните свободным кулаком. Для пинков и действий с предметами следуйте подсказкам.")),
+            new("Vehicles and mounted guns", "Транспорт и турели",
+                new("Get in and drive", "Посадка и управление",
+                    "Face the vehicle and squeeze Left Grip when prompted. Use the move stick for steering, forward and reverse.",
+                    "Посмотрите на машину и сожмите левый хват по подсказке. Стик движения — поворот, газ и задний ход."),
+                new("Aim and fire from the driver's seat", "Прицел и огонь с места водителя",
+                    "Hold both grips and move your hands to aim an armed vehicle. Right Trigger fires primary, Left Trigger fires secondary.",
+                    "Удерживайте оба хвата и двигайте руками. Правый курок — основное оружие, левый — дополнительное."),
+                new("Switch seats, pause or exit", "Смена места, пауза и выход",
+                    "Tap Y to change seats, hold Y to pause, or press X to exit the vehicle.",
+                    "Нажмите Y для смены места, удерживайте Y для паузы. Нажмите X, чтобы выйти из машины."),
+                new("Use a mounted gun", "Стационарное оружие",
+                    "Use Left Grip when prompted. Hold both grips to aim and use Right Trigger to fire. Follow the prompt to detach.",
+                    "Сожмите левый хват по подсказке. Прицеливайтесь двумя хватами, стреляйте правым курком. Снятие — по подсказке."))
+        };
+
+        public static int Hit(int page, int x, int y) =>
+            page > 0 && Previous.Contains(x, y) ? PreviousHit :
+            page + 1 < Topics.Length && Next.Contains(x, y) ? NextHit : 0;
+
+        public static int Select(int page, int hit) => hit switch
+        {
+            PreviousHit => Math.Max(0, page - 1),
+            NextHit => Math.Min(Topics.Length - 1, page + 1),
+            _ => page
+        };
+
+        public static void Draw(VrMenuSurface surface, int page, VrFitProfile profile, int hover, VrLanguage language)
+        {
+            var topic = Topics[page];
+            bool russian = language == VrLanguage.Russian;
+            surface.Text(russian ? topic.RussianTitle : topic.Title, new(300, 86, 798, 51), title: true);
+            for (int i = 0; i < topic.Tips.Length; i++)
+            {
+                var tip = topic.Tips[i];
+                int y = 143 + i * 112;
+                string explanation = russian ? tip.RussianText : tip.Text;
+                if (page == 0 && i == 0 && profile.RightStickMovement)
+                    explanation = VrText(language,
+                        "Use the right stick to move and the left stick to turn. Look around naturally with your head.",
+                        "Правый стик — ходьба, левый — поворот. Для обзора поворачивайте голову.");
+                if (page == 2 && i == 0 && profile.SuitUsesRightHand)
+                    explanation = VrText(language,
+                        "Hold the left stick click. Move your right hand toward the choice, then release the stick to confirm.",
+                        "Удерживайте левый стик. Двиньте правую руку к нужному значку и отпустите стик.");
+                surface.Text(russian ? tip.RussianTitle : tip.Title, new(301, y, 780, 34));
+                surface.Paragraph(explanation, new(301, y + 37, 780, 62));
+            }
+            surface.Text($"{page + 1} / {Topics.Length}", new(432, 648, 175, 47), muted: true, center: true);
+            if (page > 0)
+                surface.Button(Previous, VrText(language, "Previous", "Назад"), hover == PreviousHit, center: true);
+            if (page + 1 < Topics.Length)
+                surface.Button(Next, VrText(language, "Next", "Далее"), hover == NextHit, center: true);
+        }
+    }
+}

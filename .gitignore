@@ -1,0 +1,8 @@
+/build/
+**/bin/
+**/obj/
+*.obj
+*.pdb
+/installer/Play-Crysis2VR.exe
+/installer/Output/
+*.log

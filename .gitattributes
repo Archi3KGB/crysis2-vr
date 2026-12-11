@@ -1,0 +1,3 @@
+*.rtf binary
+bridge/QuestGlyphs/License.txt -diff
+licenses/Kenney-CC0.txt -diff
