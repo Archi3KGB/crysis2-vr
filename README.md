@@ -15,9 +15,9 @@ Open **VR Settings → How to Play** for the controller guide. It covers movemen
 
 The mod stores checkpoints in `game/USER/SaveGames`, profiles in `game/USER/Profiles`, and VR preferences in `game/vr-settings.json` under the mod installation. Uninstall through Windows Installed Apps. Saves and preferences are retained.
 
-For [bug reports](https://github.com/Archi3KGB/crysis2-vr/issues), include your headset and OpenXR runtime, the mission or checkpoint, and what you saw. If you attach a log from the latest `sessions` folder or `game/Game.log`, review it for personal paths first.
+Use the [preview feedback form](https://github.com/Archi3KGB/crysis2-vr/issues/new?template=preview-feedback.yml) for bug reports or working setups. The [tester guide](docs/TESTING.md) has a normal play checklist and explains which log to attach for each kind of problem.
 
-The Roadblock tank controls, camera, difficulty menu, and Quit Game passed on Quest via Virtual Desktop. The guide and installer were tested on the PC. This is an early preview, and campaign coverage is still in progress.
+The Roadblock tank controls, camera, difficulty menu, and Quit Game passed on Quest via Virtual Desktop. The guide and installer were tested on the PC. This is an early preview, and campaign coverage is still in progress. See the [changelog](CHANGELOG.md) and [validation record](docs/VALIDATION.md) for this release.
 
 ## Source and credits
 

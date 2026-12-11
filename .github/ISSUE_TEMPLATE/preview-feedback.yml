@@ -1,0 +1,51 @@
+name: VR preview feedback
+description: Report a working setup, installation problem, or gameplay issue.
+body:
+  - type: dropdown
+    id: outcome
+    attributes:
+      label: What are you reporting?
+      options:
+        - Working setup
+        - Installation or launch problem
+        - Gameplay or VR issue
+    validations:
+      required: true
+  - type: input
+    id: release
+    attributes:
+      label: Mod release
+      placeholder: v0.2.0-preview.1
+    validations:
+      required: true
+  - type: input
+    id: setup
+    attributes:
+      label: Windows, GPU, and headset
+      placeholder: Windows 11, RTX 4070, Quest 3
+    validations:
+      required: true
+  - type: dropdown
+    id: runtime
+    attributes:
+      label: Launch option
+      options:
+        - Virtual Desktop
+        - Quest Link
+        - System OpenXR
+        - Other or unknown
+        - I did not reach launch
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: What did you try and what happened?
+      description: Include the mission or checkpoint if you reached gameplay. If something went wrong, describe the steps and what you expected.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Relevant logs or screenshots
+      description: Optional. Share only the relevant part and remove personal paths or account details before attaching it.

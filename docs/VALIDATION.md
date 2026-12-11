@@ -1,0 +1,42 @@
+# Preview validation
+
+| Item | Value |
+| --- | --- |
+| Release | [v0.2.0-preview.1](https://github.com/Archi3KGB/crysis2-vr/releases/tag/v0.2.0-preview.1) |
+| Source used for the release | [7cc7665](https://github.com/Archi3KGB/crysis2-vr/commit/7cc76651d0d4de9c9de885777b51bb80517eb58b5e794ad20392b9c7213e71c1) |
+| Windows Setup | `Crysis2VR-Preview-2026-12-11-Setup.exe` |
+| Setup SHA-256 | `e29c47d1976541336d6cb9bf618df9329d584ea32f65445de223b091b7ec62f8` |
+| Test date | December 11, 2026 |
+
+## Checks completed
+
+| Check | Result |
+| --- | --- |
+| Public download | GitHub’s installer digest matched the published checksum, and the download responded without sign-in. |
+| Clean install on Windows | Installed in a disposable folder using a local Crysis 2 1.9 and Mod SDK 1.1 installation. The packaged runtime started the game and the game generated the three local optic overrides. |
+| Checkpoint on the clean install | The installed build loaded the Roadblock checkpoint and completed the PC fixture’s vehicle exit and scoped weapon check. |
+| Uninstall on Windows | Removed the disposable installation’s executable and generated optic files. The test saves and VR settings retained their hashes. |
+| Public installer upgrade | Ran the published Setup over a registered preview installation. Setup returned exit code 0. Installed binaries matched the release payload. The Start menu link pointed to the installed launcher, and saves, profiles, VR settings, and checked source-game files retained their hashes. |
+| Normal play from Start | The player launched the installed preview from its Start menu shortcut, checked the VR menu, and confirmed that Quit Game closed the app. |
+| Quest via Virtual Desktop | The player confirmed Left Grip tank entry, Left Trigger rockets, the Reflex dot, and that the driver camera stayed behind the tank while aiming. They also saw all four difficulty choices and confirmed Quit Game. |
+| How to Play guide | The PC checks covered all five topics, English and Russian rendering, Next and Previous navigation, and controller hit targets. |
+
+This record covers the checks above. Reports from other PCs, OpenXR runtimes, and later checkpoints are welcome through the [preview feedback form](https://github.com/Archi3KGB/crysis2-vr/issues/new?template=preview-feedback.yml).
+
+## Selected log lines
+
+These are excerpts from the setup and checkpoint checks. Local paths and timestamps have been removed.
+
+```text
+[Published installer upgrade]
+Installation process succeeded.
+Need to restart Windows? No
+
+[Clean install checkpoint]
+Roadblock fixture exited the transport and is on foot.
+Roadblock fixture equipped the DSG-1 with its sniper scope.
+
+[Disposable install uninstall]
+Uninstallation process succeeded.
+Need to restart Windows? No
+```
