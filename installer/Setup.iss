@@ -330,6 +330,7 @@ begin
 end;
 
 #include "engine-checks.iss"
+#include "source-checks.iss"
 
 function ValidateSource: String;
 var
@@ -394,7 +395,7 @@ end;
 
 function NextButtonClick(PageId: Integer): Boolean;
 var
-  Problem: String;
+  Problem, Advisory: String;
 begin
   Problem := '';
   if PageId = SourcePage.ID then
@@ -406,6 +407,20 @@ begin
       Log(Problem);
       Result := False;
       Exit;
+    end;
+    if Problem = '' then
+    begin
+      Advisory := SourceContentAdvisory;
+      if Advisory <> '' then
+      begin
+        Log('Source content advisory: ' + Advisory);
+        if not WizardSilent then
+        begin
+          Result := SuppressibleMsgBox(Advisory + #13#10#13#10 + 'Continue with this folder?',
+            mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDYES) = IDYES;
+          Exit;
+        end;
+      end;
     end;
   end;
   if PageId = wpSelectDir then Problem := ValidateDestination;
