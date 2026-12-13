@@ -43,10 +43,39 @@ internal static unsafe partial class Program
     }
 
     [DllImport("openxr_loader.dll")] private static extern int xrCreateInstance(InstanceInfo* info, out nint instance);
+    [DllImport("openxr_loader.dll")] private static extern int xrEnumerateInstanceExtensionProperties(nint layer,
+        uint capacity, out uint count, ExtensionProperty* properties);
     [DllImport("openxr_loader.dll")] private static extern int xrDestroyInstance(nint instance);
     [DllImport("openxr_loader.dll")] private static extern int xrGetSystem(nint instance, SystemInfo* info, out ulong system);
     [DllImport("openxr_loader.dll")] private static extern int xrEnumerateViewConfigurationViews(nint instance, ulong system, int configuration, uint capacity, out uint count, View* views);
     [DllImport("openxr_loader.dll")] private static extern int xrResultToString(nint instance, int result, byte* buffer);
+
+    private const string TouchPlusExtension = "XR_META_touch_controller_plus";
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ExtensionProperty
+    {
+        public int Type;
+        public nint Next;
+        public fixed byte Name[128];
+        public uint Version;
+    }
+
+    private static bool SupportsExtension(string name)
+    {
+        if (xrEnumerateInstanceExtensionProperties(0, 0, out uint count, null) != 0 || count == 0)
+            return false;
+        var extensions = new ExtensionProperty[count];
+        for (int i = 0; i < extensions.Length; i++) extensions[i].Type = 2;
+        fixed (ExtensionProperty* properties = extensions)
+        {
+            if (xrEnumerateInstanceExtensionProperties(0, count, out uint written, properties) != 0)
+                return false;
+            for (int i = 0; i < written; i++)
+                if (Marshal.PtrToStringAnsi((nint)properties[i].Name) == name) return true;
+        }
+        return false;
+    }
 
     private static void Check(int result, string operation, nint instance = 0)
     {
@@ -447,19 +476,24 @@ internal static unsafe partial class Program
             name.CopyTo(new Span<byte>(info.App.Name, 128));
             bool optics = args.Contains("--query-render-optics");
             bool track = (optics || args.Contains("--track") || args.Contains("--bridge") || args.Contains("--preview") || args.Contains("--gpu-preview") || args.Contains("--eye-bridge") || args.Contains("--projection-preview") || args.Contains("--live-projection"));
-            nint extension = track ? Marshal.StringToHGlobalAnsi("XR_KHR_D3D11_enable") : 0;
+            bool touchPlus = track && args.Contains("--quest-movement") && SupportsExtension(TouchPlusExtension);
+            nint* extensions = stackalloc nint[2];
+            extensions[0] = extensions[1] = 0;
             try
             {
                 if (track)
                 {
-                    info.ExtensionCount = 1;
-                    info.Extensions = (nint)(&extension);
+                    extensions[0] = Marshal.StringToHGlobalAnsi("XR_KHR_D3D11_enable");
+                    if (touchPlus) extensions[1] = Marshal.StringToHGlobalAnsi(TouchPlusExtension);
+                    info.ExtensionCount = touchPlus ? 2u : 1u;
+                    info.Extensions = (nint)extensions;
                 }
                 Check(xrCreateInstance(&info, out instance), "xrCreateInstance");
             }
             finally
             {
-                if (extension != 0) Marshal.FreeHGlobal(extension);
+                if (extensions[0] != 0) Marshal.FreeHGlobal(extensions[0]);
+                if (extensions[1] != 0) Marshal.FreeHGlobal(extensions[1]);
             }
             Console.WriteLine("OpenXR runtime initialized.");
             SystemInfo systemInfo = new() { Type = 4, FormFactor = 1 };
@@ -473,7 +507,7 @@ internal static unsafe partial class Program
             if (count != 2) throw new InvalidOperationException($"Stereo view count changed to {count}.");
             for (int i = 0; i < 2; i++)
                 Console.WriteLine($"Eye {i + 1}: {views[i].Width} x {views[i].Height} recommended.");
-            return track ? Track(instance, system, views) : 0;
+            return track ? Track(instance, system, views, touchPlus) : 0;
         }
         catch (Exception error)
         {

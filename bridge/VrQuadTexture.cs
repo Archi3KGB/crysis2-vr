@@ -11,6 +11,7 @@ internal static unsafe partial class Program
         private readonly byte[] pixels;
         private readonly int width, height;
         private readonly bool rgba;
+        public bool UsesRgba => rgba;
 
         public VrQuadTexture(nint instance, nint session, nint context, int width, int height)
         {
@@ -53,6 +54,51 @@ internal static unsafe partial class Program
                 for (int i = 0; i < pixels.Length; i += 4)
                     (pixels[i], pixels[i + 2]) = (pixels[i + 2], pixels[i]);
 
+            fixed (byte* data = pixels)
+                UploadPixels((nint)data, (uint)(width * 4));
+        }
+
+        // The menu's eye-specific cutouts reuse the pixel layout already uploaded to its base layer.
+        public Bitmap CopyUploadBitmap()
+        {
+            var image = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+            var bits = image.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+            try
+            {
+                for (int y = 0; y < height; ++y)
+                    Marshal.Copy(pixels, y * width * 4, bits.Scan0 + y * bits.Stride, width * 4);
+            }
+            finally { image.UnlockBits(bits); }
+            return image;
+        }
+
+        public void UploadFormattedBitmap(Bitmap image)
+        {
+            var bits = image.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            try { UploadPixels(bits.Scan0, (uint)bits.Stride); }
+            finally { image.UnlockBits(bits); }
+        }
+
+        public void CopyFromGpu(nint source)
+        {
+            FrameInfo acquire = new() { Type = 55 };
+            Check(xrAcquireSwapchainImage(chain, &acquire, out uint index), "Acquire VR layer image", instance);
+            WaitImage wait = new() { Type = 56, Timeout = long.MaxValue };
+            Check(xrWaitSwapchainImage(chain, &wait), "Wait for VR layer image", instance);
+            try
+            {
+                var copy = (delegate* unmanaged<nint, nint, nint, void>)(*(nint**)context)[47];
+                copy(context, images[index].Texture, source);
+            }
+            finally
+            {
+                FrameInfo release = new() { Type = 57 };
+                Check(xrReleaseSwapchainImage(chain, &release), "Release VR layer image", instance);
+            }
+        }
+
+        private void UploadPixels(nint data, uint pitch)
+        {
             FrameInfo acquire = new() { Type = 55 };
             Check(xrAcquireSwapchainImage(chain, &acquire, out uint index), "Acquire VR layer image", instance);
             WaitImage wait = new() { Type = 56, Timeout = long.MaxValue };
@@ -60,8 +106,7 @@ internal static unsafe partial class Program
             try
             {
                 var update = (delegate* unmanaged<nint, nint, uint, nint, nint, uint, uint, void>)(*(nint**)context)[48];
-                fixed (byte* data = pixels)
-                    update(context, images[index].Texture, 0, 0, (nint)data, (uint)(width * 4), 0);
+                update(context, images[index].Texture, 0, 0, data, pitch, 0);
             }
             finally
             {

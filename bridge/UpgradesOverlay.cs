@@ -31,24 +31,25 @@ internal static unsafe partial class Program
     }
     private static int CheckUpgradesPanel(string[] args)
     {
-        using var bridge = new UpgradesBridge();
-        bool sample = args.Length > 1 && args[1] == "--sample";
+        bool weaponSample = args.Length > 1 && args[1] == "--weapon-sample";
+        bool sample = weaponSample || args.Length > 1 && args[1] == "--sample";
+        using var bridge = sample ? null : new UpgradesBridge();
         var state = sample ? new UpgradeSnapshot(1, 1, 900, 3, 25, Enumerable.Range(0, 12)
-            .Select(i => new UpgradeRow(i / 3, 100, 2, $"Sample{i}", $"Module {i + 1}")).ToArray())
+            .Select(i => new UpgradeRow(i / 3, 100, 2, $"Sample{i}", $"Module {i + 1}")).ToArray(), weaponSample)
             : bridge.Read(Environment.TickCount64);
         if (state == null) throw new InvalidOperationException("Open Upgrades in the campaign test first.");
         int imageArg = sample ? 2 : 1;
         UpgradesOverlay.CheckPointer(state, args.Length > imageArg ? args[imageArg] : null);
         Console.WriteLine(state.IsWeapon
-            ? $"Passed weapon menu depth and pointer checks for {state.Rows.Length} choices."
+            ? $"Passed Weapon Setup ray, fingertip, grip anchor, hand depth, and Close checks for {state.Rows.Length} choices."
             : $"Passed Upgrades depth and pointer checks for {state.Rows.Length} modules, purchase confirmation, and Close.");
         return 0;
     }
 
-    private sealed class UpgradesOverlay : IDisposable
+    private sealed partial class UpgradesOverlay : IDisposable
     {
         private const int Width = 1440, Height = 900, FoldX = 744;
-        private const float WidthMeters = 1.18f, HeightMeters = WidthMeters * Height / Width;
+        private const float WidthMeters = 1.18f, WeaponWidthMeters = 0.60f;
         private const int NoTarget = -1, ConfirmTarget = -2, CloseTarget = -3;
         private static readonly Color[] Accent =
         {
@@ -64,25 +65,58 @@ internal static unsafe partial class Program
 
         private readonly UpgradesBridge bridge = new();
         private readonly VrQuadTexture menuTexture, cursorTexture;
+        private readonly nint instance, session, device, context;
+        private readonly bool splitWeaponMenu;
+        public const int MaxOverlayLayers = 12;
+        private readonly MenuSection[] sections = new MenuSection[5];
+        private int sectionCount;
+        private ReadOnlySpan<MenuSection> Sections => sections.AsSpan(0, sectionCount);
         private UpgradeSnapshot snapshot;
         private Pose? anchor;
-        private MenuSection left, right;
+        private float moduleWidth;
         private long openedAt;
         private MenuHit? pointer;
         private int hover = NoTarget, selected = NoTarget;
         private bool cursorUploaded;
         private MenuTriggerLatch triggerLatch;
+        private MenuTouchLatch touchLatch;
         private UpgradeCommand? command;
         private long commandAt;
         private uint commandRevision;
         private (UpgradeSnapshot Snapshot, int Hover, int Selected, VrLanguage Language) uploaded;
         public bool IsWeapon => snapshot?.IsWeapon == true;
 
-        public Pose? InspectionPose(Pose? heldWeapon, long now) => IsWeapon && anchor is Pose panel
-            ? WeaponInspectionPose(panel, heldWeapon, Math.Clamp((now - openedAt) / 280f, 0, 1)) : null;
-
-        public UpgradesOverlay(nint instance, nint session, nint context)
+        public void PlaceWeapon(Pose? head, Pose? weaponGrip, WeaponMenuMounts? mounts)
         {
+            sectionCount = 0;
+            if (head is Pose eyes && weaponGrip is Pose hand)
+            {
+                if (splitWeaponMenu)
+                    sectionCount = PlaceWeaponSections(eyes, hand, mounts, snapshot, sections);
+                if (sectionCount == 0 && TryPlaceWeaponPanel(eyes, hand, out var left, out var right))
+                    SetSections(left, right);
+            }
+        }
+
+        private static bool TryPlaceWeaponPanel(Pose head, Pose hand, out MenuSection left, out MenuSection right)
+        {
+            left = right = default;
+            var aim = new Quaternion(hand.Qx, hand.Qy, hand.Qz, hand.Qw);
+            if (!(aim.LengthSquared() is >= 0.5f and <= 1.5f)) return false;
+            Vector3 barrel = Vector3.Transform(-Vector3.UnitZ, Quaternion.Normalize(aim));
+            var center = new Vector3(hand.X, hand.Y + 0.22f, hand.Z) + 0.17f * barrel;
+            if (!FaceMenuTowardHead(head, center, out var panel)) return false;
+            (left, right) = PlaceMenu(panel, 1, 0, WeaponWidthMeters, 0);
+            return true;
+        }
+
+        public UpgradesOverlay(nint instance, nint session, nint device, nint context, bool splitWeaponMenu)
+        {
+            this.instance = instance;
+            this.session = session;
+            this.device = device;
+            this.context = context;
+            this.splitWeaponMenu = splitWeaponMenu;
             menuTexture = new VrQuadTexture(instance, session, context, Width, Height);
             try
             {
@@ -98,7 +132,7 @@ internal static unsafe partial class Program
             }
         }
 
-        public bool Begin(bool open, bool focused, Pose? head, long now)
+        public bool Begin(bool open, bool focused, long now)
         {
             if (!open || !focused)
             {
@@ -125,23 +159,46 @@ internal static unsafe partial class Program
                     selected = NoTarget;
             }
             snapshot = next;
-            if (!anchor.HasValue && head is Pose pose && PlaceLevelPanel(pose, 1.45f, -0.03f, out var placed, out _))
-                anchor = placed;
-            if (anchor is not Pose fixedPose) return false;
-            float phase = Math.Clamp((now - openedAt) / 250f, 0, 1);
-            float remaining = 1 - phase;
-            float eased = remaining * remaining * remaining;
-            if (next.IsWeapon) OffsetPanel(ref fixedPose, new Vector3(0, -0.17f, 0));
-            (left, right) = PlaceMenu(fixedPose, 1 - 0.12f * eased, 0.08f * eased);
             return true;
         }
 
-        public bool Point(Pose? aim, ButtonState trigger, long now)
+        public void PlaceModules(Pose? head, Pose? hand, long now)
         {
-            pointer = aim is Pose hand ? PointAtMenu(left, right, hand) : null;
+            if (!anchor.HasValue && head is Pose eyes && TryPlaceModulesPanel(eyes, hand, out Pose placed))
+            {
+                // Leave the panel at its opening pose so that the same hand can reach it.
+                anchor = placed;
+                var toPanel = new Vector3(placed.X - eyes.X, placed.Y - eyes.Y, placed.Z - eyes.Z);
+                moduleWidth = ModulesPanelWidth(toPanel.Length());
+            }
+            if (anchor is not Pose fixedPose) return;
+            float remaining = 1 - Math.Clamp((now - openedAt) / 250f, 0, 1);
+            float eased = remaining * remaining * remaining;
+            var (left, right) = ModulesSurfaces(fixedPose, moduleWidth, eased);
+            SetSections(left, right);
+        }
+
+        private static (MenuSection Left, MenuSection Right) ModulesSurfaces(Pose pose, float width, float easing) =>
+            PlaceMenu(pose, 1 - 0.12f * easing, 0.03f * easing, width, 0, 7, -7);
+
+        private void SetSections(MenuSection left, MenuSection right)
+        {
+            sections[0] = left;
+            sections[1] = right;
+            sectionCount = 2;
+        }
+
+        public bool Point(Pose? aim, ButtonState trigger, long now, Vector3? indexTip = null)
+        {
+            bool visible = bridge.StockHidden && sectionCount != 0;
+            bool rayPress = triggerLatch.TryPress(visible && aim.HasValue && trigger.Active != 0, trigger.Pressed != 0);
+            var touch = visible && indexTip is Vector3 tip ? FingerAtMenu(Sections, tip, snapshot, selected) : null;
+            bool tap = touchLatch.Update(touch, indexTip.GetValueOrDefault());
+            var ray = visible && aim is Pose hand ? PointAtMenu(Sections, hand, snapshot, selected) : null;
+            pointer = !rayPress && touch is FingerHit contact && MathF.Abs(contact.Depth) < 0.035f
+                ? contact.Hit : ray;
             hover = pointer is MenuHit hit ? HitTest(snapshot, selected, hit.MenuPoint) : NoTarget;
-            if (!triggerLatch.TryPress(aim.HasValue && bridge.StockHidden && trigger.Active != 0, trigger.Pressed != 0))
-                return false;
+            if (!tap && !rayPress) return false;
             if (hover == CloseTarget) return true;
             // A press can only select the object the pointer currently touches.
             if (hover == ConfirmTarget)
@@ -162,13 +219,25 @@ internal static unsafe partial class Program
             return false;
         }
 
-        public int Prepare(nint space, Quad* layers, long now, VrLanguage language)
+        public void RequestWeaponClose(long now)
         {
+            command = new UpgradeCommand(-1, 3);
+            commandAt = now;
+            commandRevision = snapshot.Revision;
+        }
+
+        public int Prepare(nint space, Quad* layers, long now, VrLanguage language,
+            RenderedMenuHand? menuHand = null, ProjectionView* eyes = null, WeaponMenuSceneDepth sceneDepth = null)
+        {
+            if (sectionCount == 0) return 0;
             var appearance = (snapshot, hover, selected, language);
             if (uploaded != appearance)
             {
                 using var art = DrawMenu(snapshot, hover, selected, language);
                 menuTexture.Upload(art);
+                weaponArt?.Dispose();
+                weaponArt = menuTexture.CopyUploadBitmap();
+                menuDepthPainter?.InvalidateArt();
                 uploaded = appearance;
             }
 
@@ -176,9 +245,24 @@ internal static unsafe partial class Program
             if (bridge.Publish(snapshot, command, now)) command = null;
             if (!bridge.StockHidden) return 0;
 
-            layers[0] = PlaceSection(space, left);
-            layers[1] = PlaceSection(space, right);
-            if (pointer is not MenuHit hit) return 2;
+            if (eyes != null)
+            {
+                if (PrepareSceneDepth(space, layers, sceneDepth, eyes)) return sectionCount * 2;
+                if (menuHand is RenderedMenuHand hand)
+                {
+                    int maskedLayers = PrepareHandDepth(space, layers, hand, eyes);
+                    if (maskedLayers != 0) return maskedLayers;
+                }
+            }
+
+            for (int i = 0; i < sectionCount; i++) layers[i] = PlaceSection(space, sections[i]);
+            if (pointer is not MenuHit hit) return sectionCount;
+            layers[sectionCount] = PlaceCursor(space, hit);
+            return sectionCount + 1;
+        }
+
+        private Quad PlaceCursor(nint space, MenuHit hit)
+        {
             if (!cursorUploaded)
             {
                 using var bitmap = DrawVrPointer();
@@ -187,27 +271,30 @@ internal static unsafe partial class Program
             }
             var marker = hit.Section.Pose;
             OffsetPanel(ref marker, hit.Section.LocalPoint(hit.Point, 0.004f));
-            layers[2] = cursorTexture.Place(space, marker, 0.024f, 0.024f);
-            return 3;
+            return cursorTexture.Place(space, marker, 0.024f, 0.024f);
         }
 
-        private readonly record struct MenuSection(Pose Pose, int Start, int Pixels, float Width, float Height)
+        private readonly record struct MenuSection(Pose Pose, int Start, int Pixels, float Width, float Height,
+            int Top = 0, int Rows = UpgradesOverlay.Height)
         {
+            public Rectangle Bounds => new(Start, Top, Pixels, Rows);
             public Vector3 LocalPoint(Vector2 point, float depth = 0) =>
                 new((point.X - 0.5f) * Width, (0.5f - point.Y) * Height, depth);
         }
 
         private readonly record struct MenuHit(MenuSection Section, Vector2 Point)
         {
-            public Vector2 MenuPoint => new((Section.Start + Point.X * Section.Pixels) / Width, Point.Y);
+            public Vector2 MenuPoint => new((Section.Start + Point.X * Section.Pixels) / Width,
+                (Section.Top + Point.Y * Section.Rows) / Height);
         }
 
-        private static (MenuSection Left, MenuSection Right) PlaceMenu(Pose anchor, float scale, float setback)
+        private static (MenuSection Left, MenuSection Right) PlaceMenu(Pose anchor, float scale, float setback,
+            float widthMeters = WidthMeters, float lateral = -0.17f, float leftBend = -10, float rightBend = -22)
         {
-            float metersPerPixel = WidthMeters * scale / Width;
-            OffsetPanel(ref anchor, new Vector3(-0.17f + (FoldX - Width / 2f) * metersPerPixel, 0, -setback));
-            return (BendSection(anchor, 0, FoldX, -10, metersPerPixel),
-                BendSection(anchor, FoldX, Width - FoldX, -22, metersPerPixel));
+            float metersPerPixel = widthMeters * scale / Width;
+            OffsetPanel(ref anchor, new Vector3(lateral + (FoldX - Width / 2f) * metersPerPixel, 0, -setback));
+            return (BendSection(anchor, 0, FoldX, leftBend, metersPerPixel),
+                BendSection(anchor, FoldX, Width - FoldX, rightBend, metersPerPixel));
         }
 
         private static MenuSection BendSection(Pose seam, int start, int pixels, float degrees, float metersPerPixel)
@@ -221,21 +308,103 @@ internal static unsafe partial class Program
             return new MenuSection(center, start, pixels, pixels * metersPerPixel, Height * metersPerPixel);
         }
 
-        private Quad PlaceSection(nint space, MenuSection section)
+        private Quad PlaceSection(nint space, MenuSection section, VrQuadTexture texture = null)
         {
-            Quad quad = menuTexture.Place(space, section.Pose, section.Width, section.Height);
+            Quad quad = (texture ?? menuTexture).Place(space, section.Pose, section.Width, section.Height);
             quad.Image.X = section.Start;
+            quad.Image.Y = section.Top;
             quad.Image.Width = section.Pixels;
+            quad.Image.Height = section.Rows;
             return quad;
         }
 
         private static MenuHit? PointAtMenu(MenuSection left, MenuSection right, Pose aim)
+            => PointAtMenu(stackalloc MenuSection[] { left, right }, aim);
+
+        private static MenuHit? PointAtMenu(ReadOnlySpan<MenuSection> sections, Pose aim,
+            UpgradeSnapshot state = null, int selection = NoTarget)
         {
-            var leftPoint = PointAtPanel(left.Pose, aim, left.Width, left.Height, out float leftDistance);
-            var rightPoint = PointAtPanel(right.Pose, aim, right.Width, right.Height, out float rightDistance);
-            if (leftPoint is Vector2 hit && leftDistance <= rightDistance)
-                return new MenuHit(left, hit);
-            return rightPoint is Vector2 other ? new MenuHit(right, other) : null;
+            float nearest = float.PositiveInfinity, nearestButton = float.PositiveInfinity;
+            MenuHit? hit = null, button = null;
+            foreach (var section in sections)
+            {
+                if (PointAtPanel(section.Pose, aim, section.Width, section.Height, out float distance) is not Vector2 point)
+                    continue;
+                var candidate = new MenuHit(section, point);
+                if (distance < nearest)
+                {
+                    nearest = distance;
+                    hit = candidate;
+                }
+                if (state != null && distance < nearestButton && HitTest(state, selection, candidate.MenuPoint) != NoTarget)
+                {
+                    nearestButton = distance;
+                    button = candidate;
+                }
+            }
+            return button ?? hit;
+        }
+
+        private readonly record struct FingerHit(MenuHit Hit, float Depth, Vector3 Normal);
+
+        private static FingerHit? FingerAtSection(MenuSection section, Vector3 tip)
+        {
+            Pose pose = section.Pose;
+            var q = new Quaternion(pose.Qx, pose.Qy, pose.Qz, pose.Qw);
+            var local = Vector3.Transform(tip - new Vector3(pose.X, pose.Y, pose.Z), Quaternion.Conjugate(q));
+            var point = new Vector2(0.5f + local.X / section.Width, 0.5f - local.Y / section.Height);
+            if (!(point.X is >= 0 and <= 1 && point.Y is >= 0 and <= 1 && local.Z is >= -0.05f and <= 0.15f))
+                return null;
+            return new FingerHit(new MenuHit(section, point), local.Z, Vector3.Transform(Vector3.UnitZ, q));
+        }
+
+        private static FingerHit? FingerAtMenu(ReadOnlySpan<MenuSection> sections, Vector3 tip, UpgradeSnapshot state, int selection)
+        {
+            FingerHit? hit = null;
+            foreach (var section in sections)
+                if (FingerAtSection(section, tip) is FingerHit candidate &&
+                    HitTest(state, selection, candidate.Hit.MenuPoint) != NoTarget &&
+                    (!hit.HasValue || MathF.Abs(candidate.Depth) < MathF.Abs(hit.Value.Depth)))
+                    hit = candidate;
+            return hit;
+        }
+
+        private struct MenuTouchLatch
+        {
+            private bool armed;
+            private Vector3 approach, previous;
+            private Rectangle section;
+
+            public bool Update(FingerHit? observation, Vector3 tip)
+            {
+                if (observation is not FingerHit contact)
+                {
+                    armed = false;
+                    return false;
+                }
+                if (contact.Depth >= 0.028f)
+                {
+                    approach = previous = tip;
+                    section = contact.Hit.Section.Bounds;
+                    armed = true;
+                    return false;
+                }
+                if (!armed || section != contact.Hit.Section.Bounds)
+                {
+                    armed = false;
+                    return false;
+                }
+                if (Vector3.DistanceSquared(tip, previous) > 0.09f * 0.09f)
+                {
+                    armed = false;
+                    return false;
+                }
+                previous = tip;
+                if (contact.Depth > 0.004f) return false;
+                armed = false;
+                // Bringing the menu toward a stationary finger must not pick an attachment.
+                return Vector3.Dot(approach - tip, contact.Normal) >= 0.008f;
+            }
         }
 
         public void Reset()
@@ -248,6 +417,8 @@ internal static unsafe partial class Program
             command = null;
             commandAt = 0;
             triggerLatch = default;
+            touchLatch = default;
+            sectionCount = 0;
         }
 
         private static void OffsetPanel(ref Pose pose, Vector3 local)
@@ -285,7 +456,7 @@ internal static unsafe partial class Program
         private static int HitTest(UpgradeSnapshot state, int selection, Vector2 hit)
         {
             var point = new PointF(hit.X * Width, hit.Y * Height);
-            if (!state.IsWeapon && ContainsStrip(Close, point)) return CloseTarget;
+            if (ContainsStrip(Close, point)) return CloseTarget;
             if (selection >= 0 && state.CanBuy(state.Rows[selection]) && ContainsStrip(Confirm, point)) return ConfirmTarget;
             Span<int> slotRows = stackalloc int[4];
             for (int i = 0; i < state.Rows.Length; ++i)
@@ -305,7 +476,7 @@ internal static unsafe partial class Program
 
         private static Pose AimAt(MenuSection section, PointF pixel, Vector3 origin)
         {
-            var point = new Vector2((pixel.X - section.Start) / section.Pixels, pixel.Y / Height);
+            var point = new Vector2((pixel.X - section.Start) / section.Pixels, (pixel.Y - section.Top) / section.Rows);
             var direction = Vector3.Normalize(SectionPoint(section, point) - origin);
             var aim = Quaternion.Normalize(new Quaternion(Vector3.Cross(-Vector3.UnitZ, direction), 1 - direction.Z));
             return new Pose { X = origin.X, Y = origin.Y, Z = origin.Z, Qx = aim.X, Qy = aim.Y, Qz = aim.Z, Qw = aim.W };
@@ -333,6 +504,64 @@ internal static unsafe partial class Program
             RectangleF bounds = RowBounds(state, slot, index);
             return AimAtMenuTarget(state, NoTarget, left, right,
                 new PointF(bounds.X + bounds.Width / 2, bounds.Y + bounds.Height / 2), new Vector3(0.22f, -0.24f, -0.27f));
+        }
+
+        private static void CheckWeaponTouch(UpgradeSnapshot state)
+        {
+            Pose head = new() { Qw = 1, Y = 1.65f };
+            Pose hand = new() { Qw = 1, X = 0.21f, Y = 1.15f, Z = -0.53f };
+            if (!TryPlaceWeaponPanel(head, hand, out var left, out var right))
+                throw new InvalidOperationException("Could not place Weapon Setup at the tracked grip.");
+            Vector3 center = SectionPoint(left, new Vector2(1, 0.5f));
+            if (center.Z > hand.Z - 0.15f)
+                throw new InvalidOperationException("Weapon Setup did not sit forward of the grip.");
+            Quaternion turned = Quaternion.CreateFromAxisAngle(Vector3.UnitY, -MathF.PI / 2);
+            if (!TryPlaceWeaponPanel(head, hand with { Qy = turned.Y, Qw = turned.W }, out var turnedLeft, out _) ||
+                SectionPoint(turnedLeft, new Vector2(1, 0.5f)).X < center.X + 0.14f)
+                throw new InvalidOperationException("Weapon Setup did not follow the turn of the barrel.");
+            if (!TryPlaceWeaponPanel(head, hand with { Z = -0.37f }, out var closer, out _) ||
+                SectionPoint(closer, new Vector2(1, 0.5f)).Z - center.Z < 0.14f)
+                throw new InvalidOperationException("Weapon Setup did not come closer with the right hand.");
+
+            CheckMenuTargets(state, stackalloc MenuSection[] { left, right }, new Vector3(-0.12f, 1.28f, -0.16f));
+        }
+
+        private static void CheckMenuTargets(UpgradeSnapshot state, ReadOnlySpan<MenuSection> panels, Vector3 leftHand)
+        {
+            Span<int> slotRows = stackalloc int[4];
+            for (int i = 0; i <= state.Rows.Length; i++)
+            {
+                bool closing = i == state.Rows.Length;
+                int slot = closing ? 0 : state.Rows[i].Slot;
+                var row = closing ? Close : RowBounds(state, slot, slotRows[slot]++);
+                int target = closing ? CloseTarget : i;
+                var pixel = new PointF(row.X + row.Width / 2, row.Y + row.Height / 2);
+                MenuSection section = default;
+                foreach (var candidate in panels)
+                    if (candidate.Bounds.Contains((int)pixel.X, (int)pixel.Y)) { section = candidate; break; }
+                if (section.Pixels == 0) throw new InvalidOperationException($"Missing menu panel for target {target}.");
+                var point = new Vector2((pixel.X - section.Start) / section.Pixels, (pixel.Y - section.Top) / section.Rows);
+                Vector3 surface = SectionPoint(section, point);
+                Pose pose = section.Pose;
+                var normal = Vector3.Transform(Vector3.UnitZ, new Quaternion(pose.Qx, pose.Qy, pose.Qz, pose.Qw));
+                if (PointAtMenu(panels, AimAt(section, pixel, leftHand), state, NoTarget) is not MenuHit pointer ||
+                    HitTest(state, NoTarget, pointer.MenuPoint) != target ||
+                    FingerAtMenu(panels, surface, state, NoTarget) is not FingerHit hit ||
+                    HitTest(state, NoTarget, hit.Hit.MenuPoint) != target)
+                    throw new InvalidOperationException($"The ray and fingertip disagreed on target {target}.");
+
+                MenuTouchLatch tap = default;
+                Vector3 approach = surface + normal * 0.06f;
+                FingerHit? approachHit = FingerAtMenu(panels, approach, state, NoTarget);
+                if (tap.Update(hit, surface) || tap.Update(approachHit, approach) || !tap.Update(hit, surface) ||
+                    tap.Update(hit, surface) || tap.Update(approachHit, approach) || !tap.Update(hit, surface))
+                    throw new InvalidOperationException($"A touch must fire once per approach for target {target}.");
+
+                tap = default;
+                if (tap.Update(approachHit, approach) || tap.Update(hit, approach) ||
+                    tap.Update(approachHit, approach) || tap.Update(null, approach) || tap.Update(hit, surface))
+                    throw new InvalidOperationException("Panel motion or lost tracking caused an unintended touch.");
+            }
         }
 
         public static void CheckPointer(UpgradeSnapshot state, string imagePath)
@@ -379,6 +608,7 @@ internal static unsafe partial class Program
 
             if (!state.IsWeapon)
             {
+                CheckModulesHandTargets(state);
                 var close = new PointF(Close.X + Close.Width / 2, Close.Y + Close.Height / 2);
                 var closeCorner = new PointF(Close.X + 2, Close.Y + 2);
                 if (AimAtMenuTarget(state, NoTarget, left, right, close, hand) != CloseTarget ||
@@ -395,6 +625,14 @@ internal static unsafe partial class Program
                     AimAtMenuTarget(affordable, 0, openingLeft, openingRight, confirm, turnedHand) != ConfirmTarget ||
                     AimAtMenuTarget(affordable with { Purchases = 0 }, 0, left, right, confirm, hand) != NoTarget)
                     throw new InvalidOperationException("Buy confirmation was available for the wrong state.");
+            }
+
+            if (state.IsWeapon)
+            {
+                CheckWeaponTouch(state);
+                CheckGroupedWeaponTargets(state);
+                CheckWeaponHandDepth();
+                MenuRenderPose.Check();
             }
 
             MenuTriggerLatch trigger = default;
@@ -484,7 +722,8 @@ internal static unsafe partial class Program
                     graphics.FillPolygon(accent, ModuleSocket(RectangleF.Inflate(socket, -socketSize * 0.22f, -socketSize * 0.22f)));
                 graphics.DrawString(state.IsWeapon ? WeaponLabel(row, language) : row.Label, bounds.Height < 42 ? compactText : rowText, light,
                     new RectangleF(bounds.X + 47, bounds.Y, bounds.Width - 193, bounds.Height), center);
-                string value = row.Equipped ? VrText(language, "ON", "ВКЛ") :
+                string value = state.IsWeapon && row.Id == "CycleFireMode" ? "" :
+                    row.Equipped ? VrText(language, "ON", "ВКЛ") :
                     state.IsWeapon ? row.Owned ? "" : VrText(language, "LOCKED", "ЗАКРЫТО") :
                     row.Owned ? VrText(language, "OWNED", "КУПЛЕН") : row.Price.ToString("N0");
                 graphics.DrawString(value, rowData, row.Equipped || state.CanBuy(row) ? accent : light,
@@ -492,14 +731,14 @@ internal static unsafe partial class Program
             }
 
             bool canBuy = selection >= 0 && state.CanBuy(state.Rows[selection]);
-            string footer = selection < 0 ? VrText(language, "Point at a module and pull the trigger", "Наведите на модуль и нажмите курок") :
+            string footer = selection < 0 ? VrText(language, "Point + left trigger or tap with index finger", "Наведите и нажмите левый курок или коснитесь пальцем") :
                 canBuy ? state.Rows[selection].Label :
-                state.Rows[selection].Owned ? VrText(language, "Trigger to toggle an owned module", "Нажмите курок, чтобы сменить модуль") :
+                state.Rows[selection].Owned ? VrText(language, "Select to toggle the module", "Выберите модуль для переключения") :
                 state.Catalyst < state.Rows[selection].Price ? VrText(language, "More catalyst required", "Нужно больше катализатора") : VrText(language, "No upgrade purchase available", "Покупка недоступна");
             if (state.IsWeapon)
                 footer = selection >= 0 && !state.Rows[selection].Owned
                     ? VrText(language, "Attachment locked", "Оснащение закрыто")
-                    : VrText(language, "Point and press trigger or A", "Наведите и нажмите курок или A");
+                    : VrText(language, "Point + left trigger or tap with index finger", "Наведите и нажмите левый курок или коснитесь пальцем");
             var controls = new RectangleF(56, 768, 680, 96);
             DrawStrip(graphics, controls, mint, false);
             graphics.DrawString(footer, rowText, light, new RectangleF(83, 770, 627, 52), center);
@@ -507,11 +746,8 @@ internal static unsafe partial class Program
                 ? VrText(language, "Right-stick click to close", "Нажмите правый стик, чтобы закрыть")
                 : VrText(language, "Left-stick click to close", "Нажмите левый стик, чтобы закрыть");
             graphics.DrawString(close, label, meter, new RectangleF(83, 818, 627, 37), center);
-            if (!state.IsWeapon)
-            {
-                DrawStrip(graphics, Close, mint, hovered == CloseTarget);
-                graphics.DrawString(VrText(language, "CLOSE", "ЗАКРЫТЬ"), label, light, Close, middle);
-            }
+            DrawStrip(graphics, Close, mint, hovered == CloseTarget);
+            graphics.DrawString(VrText(language, "CLOSE", "ЗАКРЫТЬ"), label, light, Close, middle);
             if (canBuy)
             {
                 DrawStrip(graphics, Confirm, mint, hovered == ConfirmTarget);
@@ -522,7 +758,9 @@ internal static unsafe partial class Program
 
         private static string WeaponLabel(UpgradeRow row, VrLanguage language) => row.Id switch
         {
-            "CycleFireMode" => VrText(language, "Switch firing mode", "Сменить режим огня"),
+            "CycleFireMode" => row.Equipped
+                ? VrText(language, "Switch mode on close", "Смена режима при закрытии")
+                : VrText(language, "Switch firing mode", "Сменить режим огня"),
             "SemiAutomaticFire" => VrText(language, "No underbarrel", "Без подствольного"),
             "Ironsight" => VrText(language, "Iron sights", "Открытый прицел"),
             "GrenadeLauncher" => VrText(language, "Grenade launcher", "Гранатомёт"),
@@ -562,6 +800,7 @@ internal static unsafe partial class Program
 
         public void Dispose()
         {
+            DisposeHandDepth();
             bridge.Dispose();
             cursorTexture.Dispose();
             menuTexture.Dispose();

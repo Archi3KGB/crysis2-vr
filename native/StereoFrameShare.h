@@ -12,8 +12,10 @@ struct StereoFrameInfo
     UINT width, height, format, ownerPid;
     LONG64 eyeKey;
     StereoForearm forearm;
+    LONG64 menuDepthToken;
+    MenuEyeDepth menuDepth[2];
 };
-C_ASSERT(sizeof(StereoFrameInfo) == 88);
+C_ASSERT(sizeof(StereoFrameInfo) == 376);
 
 static const LONG64 kPackedFlatFrame = (-9223372036854775807LL - 1);
 static const LONG64 kDuplicatedSideBySideMovie = kPackedFlatFrame + 1;
@@ -134,6 +136,7 @@ static void CopyStereoFrame(void* chain, ULONGLONG eyeTick, LONG64 eyeKey, const
             frame->observedEyeTick = eyeTick;
             frame->eyeKey = eyeKey;
             frame->forearm = forearm;
+            frame->menuDepthToken = 0;
             ++frame->serial;
             ((ReleaseStereoKey)methods[9])(keyed, 1);
         }

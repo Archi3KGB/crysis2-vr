@@ -72,7 +72,7 @@ static void CaptureWeaponFlash(void* object, const char* method, const UpgradeFl
         UpgradeRow& mode = g_weaponSnapshot.rows[g_weaponSnapshot.count++];
         memset(&mode, 0, sizeof(mode));
         mode.slot = 3;
-        mode.flags = kUpgradeOwned | kUpgradeUnlocked;
+        mode.flags = kUpgradeOwned | kUpgradeUnlocked | (g_weaponCycleOnClose ? kUpgradeEquipped : 0);
         strcpy(mode.id, kCycleFireMode);
         strcpy(mode.label, "Switch fire mode");
     }
@@ -94,9 +94,18 @@ static void SelectWeaponRow(void* menu, const UpgradeRow& row, ULONGLONG now)
     if (!(row.flags & kUpgradeOwned)) return;
     if (!strcmp(row.id, kCycleFireMode))
     {
-        // Return to gameplay before emitting the game's existing fire-mode input.
-        g_weaponCycleOnClose = true;
-        InterlockedExchange64(&g_questWeaponMenuTick, (LONG64)now);
+        // The native fire-mode input is accepted once Weapon Setup has closed.
+        // Mark the pending change and keep the panel open for further selections.
+        g_weaponCycleOnClose = !g_weaponCycleOnClose;
+        for (DWORD i = 0; i < g_weaponSnapshot.count; ++i)
+        {
+            UpgradeRow& mode = g_weaponSnapshot.rows[i];
+            if (!strcmp(mode.id, kCycleFireMode)) mode.flags ^= kUpgradeEquipped;
+        }
+        ++g_weaponSnapshot.revision;
+        const char* note = g_weaponCycleOnClose ? "Weapon setup queued a fire-mode change.\n" :
+            "Weapon setup cleared the queued fire-mode change.\n";
+        AppendTextFile("campaign_upgrades.txt", note, (DWORD)strlen(note));
         return;
     }
     char id[sizeof(row.id)];
@@ -159,8 +168,11 @@ static void UpdateWeaponMenu(void* menu)
     if (visible && g_weaponHidden && request.serial && request.serial != g_weaponSerial)
     {
         g_weaponSerial = request.serial;
-        if (request.kind == 1 && request.commandTick && request.commandTick <= now && now - request.commandTick <= 200 &&
-            UpgradeGameFocused())
+        const bool recent = request.commandTick && request.commandTick <= now && now - request.commandTick <= 200 &&
+            UpgradeGameFocused();
+        if (recent && request.kind == 3)
+            InterlockedExchange64(&g_questWeaponMenuTick, (LONG64)now);
+        else if (recent && request.kind == 1)
         {
             const UpgradeRow* choice = NULL;
             if (request.reserved)

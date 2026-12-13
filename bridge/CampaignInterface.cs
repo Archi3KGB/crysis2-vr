@@ -9,13 +9,13 @@ internal static unsafe partial class Program
 {
     private enum CampaignPrompt : byte
     {
-        None, Use, Pickup, Swap, Grab, PowerKick, DetachGun, LeaveGun, Tag, CloseVisor, Look, Crouch, Jump, HoldDoor, Padlock, OpenDoor, OpenVisor, ZoomVisor, Armor, Cloak, Nanovision, Fire, WeaponSetup, Explosives, FindAmmo, Slide, Ledge, LeanLeft, LeanRight, LeanOver, LookAt, Special, ThrowObject, ReloadCheckpoint, OpenGate, SuitModules, VehiclePrimary, VehicleSecondary, EnterVehicle
+        None, Use, Pickup, Swap, Grab, PowerKick, DetachGun, LeaveGun, Tag, CloseVisor, Look, Crouch, Jump, HoldDoor, Padlock, OpenDoor, OpenVisor, ZoomVisor, Armor, Cloak, Nanovision, Fire, WeaponSetup, Explosives, FindAmmo, Slide, Ledge, LeanLeft, LeanRight, LeanOver, LookAt, Special, ThrowObject, ReloadCheckpoint, OpenGate, SuitModules, VehiclePrimary, VehicleSecondary, EnterVehicle, ReleaseGrab
     }
 
     private readonly record struct EquipmentStatus(bool HasAmmo, int Magazine, int Reserve, int Belt, bool HasEnergy, int Energy, bool LowEnergy = false);
-    private readonly record struct CampaignInterfaceFrame(CampaignPrompt Prompt, int Zoom, string Notice, EquipmentStatus Equipment = default, WristStatus Status = default, bool AmmoPickup = false, string Subtitle = "");
-    private enum QuestPromptGlyph { Grip, HoldGrip, Punch, HoldStick, X, Trigger, Headset, StickUp, StickDown, RightStickClick, LeftStickClick, LeftTrigger, A, B }
-    private readonly record struct PromptText(string Action, QuestPromptGlyph Control);
+    private readonly record struct CampaignInterfaceFrame(CampaignPrompt Prompt, int Zoom, string Notice, EquipmentStatus Equipment = default, WristStatus Status = default, bool AmmoPickup = false, string Subtitle = "", bool SuitThumbRest = false, VrButtonBindings? ButtonBindings = null, bool RightStickMovement = false);
+    private enum QuestPromptGlyph { Grip, HoldGrip, Punch, HoldStick, X, Y, Trigger, Headset, StickUp, StickDown, RightStickClick, LeftStickClick, LeftTrigger, A, B, ThumbRest, Unbound }
+    private readonly record struct PromptText(string Action, QuestPromptGlyph Control, bool LeftStick = false);
 
     private sealed class CampaignInterfaceSource : IDisposable
     {
@@ -44,8 +44,14 @@ internal static unsafe partial class Program
         public CampaignPrompt ActivePrompt(long now)
         {
             long prompt = view.ReadInt64(Prompt);
-            return Fresh(prompt >> 8, now, 450) && (byte)prompt <= (byte)CampaignPrompt.EnterVehicle
+            return Fresh(prompt >> 8, now, 450) && (byte)prompt <= (byte)CampaignPrompt.ReleaseGrab
                 ? (CampaignPrompt)(byte)prompt : CampaignPrompt.None;
+        }
+
+        public bool VisorActive(long now)
+        {
+            long visor = view.ReadInt64(Visor);
+            return (visor & 1) != 0 && Fresh(visor >> 1, now, 450);
         }
 
         public CampaignInterfaceFrame Read(long now, VehicleSeat seat)
@@ -137,14 +143,17 @@ internal static unsafe partial class Program
         }
 
         public CampaignPrompt ActivePrompt(long now) => source.ActivePrompt(now);
+        public bool VisorActive(long now) => source.VisorActive(now);
 
         public int Prepare(nint headSpace, nint localSpace, EyeView leftEye, StereoForearmPose? forearm, Quad* target,
             VehicleSeat seat, long now, VrLanguage language, out bool headShown, out bool wristShown, bool promptOnly = false,
-            VrFitProfile fit = null)
+            VrFitProfile fit = null, bool suitThumbRest = false)
         {
             prepared = source.Read(now, seat);
             if (promptOnly) prepared = new CampaignInterfaceFrame(prepared.Prompt, 0, "", Subtitle: prepared.Subtitle);
-            var hud = prepared with { Equipment = default, Status = default,
+            var hud = prepared with { Equipment = default, Status = default, SuitThumbRest = suitThumbRest,
+                ButtonBindings = fit?.ButtonBindings,
+                RightStickMovement = fit?.RightStickMovement == true,
                 Prompt = fit?.InteractionPrompts == false ? CampaignPrompt.None : prepared.Prompt };
             headShown = hud.Prompt != CampaignPrompt.None || hud.Zoom > 0 || hud.AmmoPickup || !string.IsNullOrWhiteSpace(hud.Notice) ||
                 !string.IsNullOrWhiteSpace(hud.Subtitle);
@@ -306,11 +315,18 @@ internal static unsafe partial class Program
                 DrawPunchGlyph(graphics, ink, x + 32, y);
             else if (label.Control == QuestPromptGlyph.Headset)
                 DrawHeadsetGlyph(graphics, ink, x + 32, y);
+            else if (label.Control == QuestPromptGlyph.ThumbRest)
+            {
+                using var outline = new Pen(VrHudTheme.Text, 2);
+                graphics.DrawEllipse(outline, x + 19, y - 10, 26, 23);
+                graphics.FillEllipse(ink, x + 28, y - 4, 8, 8);
+            }
             else if (label.Control is QuestPromptGlyph.RightStickClick or
-                QuestPromptGlyph.LeftTrigger or QuestPromptGlyph.A or QuestPromptGlyph.B)
+                QuestPromptGlyph.LeftTrigger or QuestPromptGlyph.A or QuestPromptGlyph.B or
+                QuestPromptGlyph.Y or QuestPromptGlyph.Unbound)
                 DrawControlMonogram(graphics, ink, x + 32, y, label.Control);
             else if (label.Control is QuestPromptGlyph.StickUp or QuestPromptGlyph.StickDown)
-                DrawRightStickDirection(graphics, ink, x + 32, y, label.Control);
+                DrawStickDirection(graphics, ink, x + 32, y, label.Control, label.LeftStick);
             else
             {
                 Image icon = label.Control switch
@@ -342,6 +358,8 @@ internal static unsafe partial class Program
                 QuestPromptGlyph.RightStickClick => "R",
                 QuestPromptGlyph.LeftTrigger => "LT",
                 QuestPromptGlyph.A => "A",
+                QuestPromptGlyph.Y => "Y",
+                QuestPromptGlyph.Unbound => "–",
                 _ => "B"
             };
             using var pen = new Pen(ink, 2.5f);
@@ -356,13 +374,13 @@ internal static unsafe partial class Program
             graphics.DrawString(text, font, ink, new PointF(x, y), centered);
         }
 
-        private static void DrawRightStickDirection(Graphics graphics, Brush ink, float x, float y, QuestPromptGlyph control)
+        private static void DrawStickDirection(Graphics graphics, Brush ink, float x, float y, QuestPromptGlyph control, bool leftStick)
         {
             using var outline = new Pen(ink, 2.6f) { LineJoin = LineJoin.Round };
-            using var right = new Font("Segoe UI", 13, FontStyle.Bold, GraphicsUnit.Pixel);
+            using var font = new Font("Segoe UI", 13, FontStyle.Bold, GraphicsUnit.Pixel);
             using var center = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
             graphics.DrawEllipse(outline, x - 11, y - 11, 22, 22);
-            graphics.DrawString("R", right, ink, new RectangleF(x - 10, y - 10, 20, 20), center);
+            graphics.DrawString(leftStick ? "L" : "R", font, ink, new RectangleF(x - 10, y - 10, 20, 20), center);
             float direction = control == QuestPromptGlyph.StickUp ? -1 : 1;
             graphics.DrawLines(outline, new PointF[] { new(x - 6, y + 16 * direction),
                 new(x, y + 21 * direction), new(x + 6, y + 16 * direction) });
@@ -396,8 +414,27 @@ internal static unsafe partial class Program
             graphics.Restore(state);
         }
 
-        private static PromptText Label(CampaignPrompt prompt, VrLanguage language)
+        private static PromptText Label(CampaignPrompt prompt, VrLanguage language, bool suitThumbRest = false,
+            VrButtonBindings? buttonBindings = null, bool rightStickMovement = false)
         {
+            var bindings = buttonBindings ?? VrButtonBindings.Default;
+            PromptText Bound(string english, string russian, VrButton button)
+            {
+                var glyph = button switch
+                {
+                    VrButton.A => QuestPromptGlyph.A,
+                    VrButton.B => QuestPromptGlyph.B,
+                    VrButton.X => QuestPromptGlyph.X,
+                    VrButton.Y => QuestPromptGlyph.Y,
+                    VrButton.LeftStick => QuestPromptGlyph.LeftStickClick,
+                    VrButton.RightStick => QuestPromptGlyph.RightStickClick,
+                    _ => QuestPromptGlyph.Unbound
+                };
+                string action = glyph == QuestPromptGlyph.Unbound
+                    ? VrText(language, "Set a button in VR Controls", "Назначьте кнопку в настройках VR")
+                    : VrText(language, english, russian);
+                return new(action, glyph);
+            }
             return prompt switch
             {
                 CampaignPrompt.Use => new(VrText(language, "Use", "Использовать"), QuestPromptGlyph.Grip),
@@ -408,34 +445,38 @@ internal static unsafe partial class Program
                 CampaignPrompt.DetachGun => new(VrText(language, "Detach gun", "Снять пулемёт"), QuestPromptGlyph.HoldStick),
                 CampaignPrompt.LeaveGun => new(VrText(language, "Leave gun", "Отпустить пулемёт"), QuestPromptGlyph.X),
                 CampaignPrompt.Tag => new(VrText(language, "Tag target", "Отметить цель"), QuestPromptGlyph.Trigger),
-                CampaignPrompt.CloseVisor => new(VrText(language, "Close visor", "Закрыть визор"), QuestPromptGlyph.X),
+                CampaignPrompt.CloseVisor => Bound("Close visor", "Закрыть визор", bindings.Visor),
                 CampaignPrompt.Look => new(VrText(language, "Turn your head", "Поверните голову"), QuestPromptGlyph.Headset),
-                CampaignPrompt.Crouch => new(VrText(language, "Crouch", "Присядьте"), QuestPromptGlyph.StickDown),
-                CampaignPrompt.Jump => new(VrText(language, "Jump", "Прыгните"), QuestPromptGlyph.StickUp),
+                CampaignPrompt.Crouch => new(VrText(language, "Crouch", "Присядьте"), QuestPromptGlyph.StickDown, rightStickMovement),
+                CampaignPrompt.Jump => new(VrText(language, "Jump", "Прыгните"), QuestPromptGlyph.StickUp, rightStickMovement),
                 CampaignPrompt.HoldDoor => new(VrText(language, "Hold to open hatch", "Удерживайте, чтобы открыть люк"), QuestPromptGlyph.HoldGrip),
-                CampaignPrompt.Padlock => new(VrText(language, "Break the lock", "Сбейте замок"), QuestPromptGlyph.RightStickClick),
+                CampaignPrompt.Padlock => Bound("Break the lock", "Сбейте замок", bindings.FireMode),
                 CampaignPrompt.OpenDoor => new(VrText(language, "Open door", "Открыть дверь"), QuestPromptGlyph.Grip),
                 CampaignPrompt.OpenGate => new(VrText(language, "Open gate", "Открыть ворота"), QuestPromptGlyph.Grip),
-                CampaignPrompt.OpenVisor => new(VrText(language, "Open visor", "Включите визор"), QuestPromptGlyph.X),
+                CampaignPrompt.OpenVisor => Bound("Open visor", "Включите визор", bindings.Visor),
                 CampaignPrompt.ZoomVisor => new(VrText(language, "Zoom visor", "Приблизьте визор"), QuestPromptGlyph.LeftTrigger),
-                CampaignPrompt.Armor => new(VrText(language, "Tap for Armor", "Нажмите для брони"), QuestPromptGlyph.LeftStickClick),
-                CampaignPrompt.Cloak => new(VrText(language, "Hold, then select Cloak", "Удерживайте и выберите маскировку"), QuestPromptGlyph.LeftStickClick),
-                CampaignPrompt.SuitModules => new(VrText(language, "Hold, lift hand, release for Modules", "Модули · удержать, поднять руку, отпустить"), QuestPromptGlyph.LeftStickClick),
+                CampaignPrompt.Armor when suitThumbRest => new(VrText(language, "Thumb rest + wave left for Armor", "Броня · касание и взмах влево"), QuestPromptGlyph.ThumbRest),
+                CampaignPrompt.Cloak when suitThumbRest => new(VrText(language, "Thumb rest + wave down-right for Cloak", "Маскировка · касание и взмах вниз-вправо"), QuestPromptGlyph.ThumbRest),
+                CampaignPrompt.SuitModules when suitThumbRest => new(VrText(language, "Thumb rest + lift hand for Modules", "Модули · касание и взмах вверх"), QuestPromptGlyph.ThumbRest),
+                CampaignPrompt.Armor => Bound("Tap for Armor", "Нажмите для брони", bindings.Sprint),
+                CampaignPrompt.Cloak => Bound("Hold, then select Cloak", "Удерживайте и выберите маскировку", bindings.Sprint),
+                CampaignPrompt.SuitModules => Bound("Hold, lift hand, release for Modules", "Модули · удержать, поднять руку, отпустить", bindings.Sprint),
                 CampaignPrompt.Nanovision => new(VrText(language, "Squeeze near your temple", "Сожмите у виска"), QuestPromptGlyph.Grip),
                 CampaignPrompt.Fire => new(VrText(language, "Fire", "Стреляйте"), QuestPromptGlyph.Trigger),
                 CampaignPrompt.EnterVehicle => new(VrText(language, "Enter vehicle", "Сесть в машину"), QuestPromptGlyph.Grip),
                 CampaignPrompt.VehiclePrimary => new(VrText(language, "Fire primary weapon", "Огонь из основного оружия"), QuestPromptGlyph.Trigger),
                 CampaignPrompt.VehicleSecondary => new(VrText(language, "Fire secondary weapon", "Огонь из дополнительного оружия"), QuestPromptGlyph.LeftTrigger),
-                CampaignPrompt.WeaponSetup => new(VrText(language, "Hold to set up weapon", "Удерживайте для настройки оружия"), QuestPromptGlyph.A),
-                CampaignPrompt.Explosives => new(VrText(language, "Hold to cycle explosives", "Удерживайте для смены взрывчатки"), QuestPromptGlyph.B),
+                CampaignPrompt.WeaponSetup => Bound("Hold to set up weapon", "Удерживайте для настройки оружия", bindings.Reload),
+                CampaignPrompt.Explosives => Bound("Hold to cycle explosives", "Удерживайте для смены взрывчатки", bindings.Cycle),
                 CampaignPrompt.FindAmmo => new(VrText(language, "Find pistol ammo", "Найдите боеприпасы для пистолета"), QuestPromptGlyph.Grip),
-                CampaignPrompt.Slide => new(VrText(language, "Crouch while sprinting", "Присядьте во время бега"), QuestPromptGlyph.StickDown),
-                CampaignPrompt.Ledge => new(VrText(language, "Jump to grab the ledge", "Прыгните, чтобы ухватиться за уступ"), QuestPromptGlyph.StickUp),
+                CampaignPrompt.Slide => new(VrText(language, "Crouch while sprinting", "Присядьте во время бега"), QuestPromptGlyph.StickDown, rightStickMovement),
+                CampaignPrompt.Ledge => new(VrText(language, "Jump to grab the ledge", "Прыгните, чтобы ухватиться за уступ"), QuestPromptGlyph.StickUp, rightStickMovement),
                 CampaignPrompt.LeanLeft => new(VrText(language, "Lean left", "Наклонитесь влево"), QuestPromptGlyph.Headset),
                 CampaignPrompt.LeanRight => new(VrText(language, "Lean right", "Наклонитесь вправо"), QuestPromptGlyph.Headset),
                 CampaignPrompt.LeanOver => new(VrText(language, "Look over cover", "Выгляните из-за укрытия"), QuestPromptGlyph.Headset),
                 CampaignPrompt.LookAt => new(VrText(language, "Look at the target", "Посмотрите на цель"), QuestPromptGlyph.Headset),
-                CampaignPrompt.Special => new(VrText(language, "Stealth takedown", "Тихое устранение"), QuestPromptGlyph.RightStickClick),
+                CampaignPrompt.Special => Bound("Stealth takedown", "Тихое устранение", bindings.FireMode),
+                CampaignPrompt.ReleaseGrab => new(VrText(language, "Release grip to throw", "Отпустите хват для броска"), QuestPromptGlyph.Grip),
                 CampaignPrompt.ThrowObject => new(VrText(language, "Throw object", "Бросьте предмет"), QuestPromptGlyph.Trigger),
                 CampaignPrompt.ReloadCheckpoint => new(VrText(language, "Reload checkpoint", "Загрузите контрольную точку"), QuestPromptGlyph.Grip),
                 _ => default
@@ -464,6 +505,33 @@ internal static unsafe partial class Program
                 if (modules.Control != QuestPromptGlyph.LeftStickClick ||
                     graphics.MeasureString(modules.Action, font).Width + 77 > PromptBounds.Width)
                     throw new InvalidOperationException($"The Modules prompt must fit with its left-stick glyph in {language}.");
+                foreach (var suitPrompt in new[] { CampaignPrompt.Armor, CampaignPrompt.Cloak, CampaignPrompt.SuitModules })
+                {
+                    var touch = Label(suitPrompt, language, suitThumbRest: true);
+                    if (touch.Control != QuestPromptGlyph.ThumbRest ||
+                        graphics.MeasureString(touch.Action, font).Width + 77 > PromptBounds.Width)
+                        throw new InvalidOperationException($"The {suitPrompt} prompt must fit with its thumb-rest glyph in {language}.");
+                }
+                var mapped = VrButtonBindings.Default.Assign(VrControl.Visor, VrButton.Y)
+                    .Assign(VrControl.Cycle, VrButton.Unbound).Assign(VrControl.Reload, VrButton.RightStick)
+                    .Assign(VrControl.FireMode, VrButton.B).Assign(VrControl.Sprint, VrButton.A);
+                foreach (var (prompt, glyph) in new[]
+                {
+                    (CampaignPrompt.OpenVisor, QuestPromptGlyph.Y), (CampaignPrompt.CloseVisor, QuestPromptGlyph.Y),
+                    (CampaignPrompt.WeaponSetup, QuestPromptGlyph.RightStickClick), (CampaignPrompt.Explosives, QuestPromptGlyph.Unbound),
+                    (CampaignPrompt.Padlock, QuestPromptGlyph.B), (CampaignPrompt.Special, QuestPromptGlyph.B),
+                    (CampaignPrompt.SuitModules, QuestPromptGlyph.A), (CampaignPrompt.LeaveGun, QuestPromptGlyph.X),
+                    (CampaignPrompt.EnterVehicle, QuestPromptGlyph.Grip)
+                })
+                {
+                    var label = Label(prompt, language, buttonBindings: mapped);
+                    if (label.Control != glyph || graphics.MeasureString(label.Action, font).Width + 77 > PromptBounds.Width)
+                        throw new InvalidOperationException($"The remapped {prompt} prompt must show {glyph} and fit in {language}.");
+                }
+                if (Label(CampaignPrompt.Jump, language).LeftStick ||
+                    !Label(CampaignPrompt.Jump, language, rightStickMovement: true).LeftStick ||
+                    !Label(CampaignPrompt.Crouch, language, rightStickMovement: true).LeftStick)
+                    throw new InvalidOperationException("Stance prompts must follow the turn stick.");
             }
         }
 
@@ -513,7 +581,7 @@ internal static unsafe partial class Program
                 graphics.DrawString(frame.Subtitle, font, ink, bounds, format);
             }
             if (frame.Prompt != CampaignPrompt.None)
-                DrawPrompt(graphics, Label(frame.Prompt, language));
+                DrawPrompt(graphics, Label(frame.Prompt, language, frame.SuitThumbRest, frame.ButtonBindings, frame.RightStickMovement));
             return bitmap;
         }
 

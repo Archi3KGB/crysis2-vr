@@ -1,5 +1,10 @@
-#define AppTitle "Crysis 2 VR Preview"
-#define AppVersion "0.2.0.20261211"
+#define AppTitle "Crysis 2 VR"
+#ifndef AppVersion
+#define AppVersion "0.2.1.20261212"
+#endif
+#ifndef OutputName
+#define OutputName "Crysis2VR-0.2.1-Setup"
+#endif
 
 [Setup]
 #ifdef DisposableInstall
@@ -17,19 +22,25 @@ DefaultGroupName=Crysis 2 VR
 #endif
 AllowNoIcons=no
 DisableProgramGroupPage=yes
+DisableDirPage=no
 DisableWelcomePage=no
 LicenseFile=..\licenses\Crytek-SDK-License.rtf
 UninstallDisplayName={#AppTitle}
-UninstallDisplayIcon={app}\Play-Crysis2VR.exe
+UninstallDisplayIcon={app}\Crysis2VR.ico
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.17763
+#ifndef DisposableInstall
 AppMutex=Local\Crysis2-VR-Preview-Bootstrap,Local\Crysis2-VR-Campaign-Launcher
+#endif
 CloseApplications=no
 RestartApplications=no
 WizardStyle=modern
-OutputBaseFilename=Crysis2VR-Preview-2026-12-11-Setup
+SetupIconFile=art\Crysis2VR.ico
+WizardImageFile=art\wizard-portrait.png
+WizardSmallImageFile=art\vr-helmet.png
+OutputBaseFilename={#OutputName}
 Compression=lzma2
 SolidCompression=yes
 SetupLogging=yes
@@ -38,29 +49,20 @@ SetupLogging=yes
 Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
 
 [Files]
-Source: "{code:GetGameSource}\Engine\*"; DestDir: "{app}\game\Engine"; ExternalSize: {#EngineBytes}; Flags: external recursesubdirs createallsubdirs ignoreversion
-Source: "{code:GetGameSource}\gamecrysis2\*"; DestDir: "{app}\game\gamecrysis2"; ExternalSize: {#GameBytes}; Flags: external recursesubdirs createallsubdirs ignoreversion
-Source: "{code:GetGameSource}\patch\*"; DestDir: "{app}\game\patch"; ExternalSize: {#PatchBytes}; Flags: external recursesubdirs createallsubdirs ignoreversion
+Source: "{code:GetGameSource}\Engine\*"; DestDir: "{app}\game\Engine"; ExternalSize: {#EngineBytes}; Flags: external recursesubdirs createallsubdirs ignoreversion; Check: InstallOriginalGame
+Source: "{code:GetGameSource}\gamecrysis2\*"; DestDir: "{app}\game\gamecrysis2"; ExternalSize: {#GameBytes}; Flags: external recursesubdirs createallsubdirs ignoreversion; Check: InstallOriginalGame
+Source: "{code:GetGameSource}\patch\*"; DestDir: "{app}\game\patch"; ExternalSize: {#PatchBytes}; Flags: external recursesubdirs createallsubdirs ignoreversion; Check: InstallOriginalGame
 #include "engine-files.iss"
-Source: "{tmp}\crysis2vr-system.cfg"; DestDir: "{app}\game"; DestName: "system.cfg"; ExternalSize: 1024; Flags: external ignoreversion
+Source: "{tmp}\crysis2vr-system.cfg"; DestDir: "{app}\game"; DestName: "system.cfg"; ExternalSize: 1024; Flags: external ignoreversion; Check: InstallOriginalGame
 Source: "game.cfg"; DestDir: "{app}\game\USER"; Flags: onlyifdoesntexist uninsneveruninstall
 Source: "profile-marker"; DestDir: "{app}"; DestName: ".crysis2vr-profile"; Attribs: hidden; Flags: onlyifdoesntexist uninsneveruninstall
-Source: "{#ReleaseRoot}\bridge\*"; DestDir: "{app}\bridge"; Flags: ignoreversion
-Source: "{#ReleaseRoot}\licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversion
-Source: "{#ReleaseRoot}\payload\gamecrysis2\*"; DestDir: "{app}\game\gamecrysis2"; Flags: recursesubdirs createallsubdirs ignoreversion
-Source: "{#ReleaseRoot}\payload\Crysis2VR-Campaign.exe"; DestDir: "{app}\game\Bin64"; Flags: ignoreversion
-Source: "{#ReleaseRoot}\Play-Crysis2VR.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#ReleaseRoot}\Play-Crysis2VR.deps.json"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#ReleaseRoot}\Play-Crysis2VR.runtimeconfig.json"; DestDir: "{app}"; Flags: ignoreversion
-Source: "Play-Crysis2VR.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "Readme.txt"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#RuntimeRoot}\*"; DestDir: "{app}\runtime"; Flags: recursesubdirs ignoreversion
+#include PayloadFiles
 
 [Icons]
-Name: "{group}\Crysis 2 VR"; Filename: "{app}\Play-Crysis2VR.exe"; WorkingDir: "{app}"
-Name: "{group}\Crysis 2 VR (Quest Link)"; Filename: "{app}\Play-Crysis2VR.exe"; Parameters: "Link"; WorkingDir: "{app}"
-Name: "{group}\Crysis 2 VR (System OpenXR)"; Filename: "{app}\Play-Crysis2VR.exe"; Parameters: "System"; WorkingDir: "{app}"
-Name: "{autodesktop}\Crysis 2 VR"; Filename: "{app}\Play-Crysis2VR.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{group}\Crysis 2 VR"; Filename: "{app}\Play-Crysis2VR.exe"; WorkingDir: "{app}"; IconFilename: "{app}\Crysis2VR.ico"
+Name: "{group}\Crysis 2 VR (Quest Link)"; Filename: "{app}\Play-Crysis2VR.exe"; Parameters: "Link"; WorkingDir: "{app}"; IconFilename: "{app}\Crysis2VR.ico"
+Name: "{group}\Crysis 2 VR (System OpenXR)"; Filename: "{app}\Play-Crysis2VR.exe"; Parameters: "System"; WorkingDir: "{app}"; IconFilename: "{app}\Crysis2VR.ico"
+Name: "{autodesktop}\Crysis 2 VR"; Filename: "{app}\Play-Crysis2VR.exe"; WorkingDir: "{app}"; Tasks: desktopicon; IconFilename: "{app}\Crysis2VR.ico"
 
 [Run]
 Filename: "{app}\Play-Crysis2VR.exe"; Description: "Start Crysis 2 VR with Virtual Desktop"; Flags: postinstall nowait skipifsilent unchecked
@@ -82,18 +84,25 @@ const
 
 var
   SourcePage: TInputDirWizardPage;
-  GameSource: String;
+  GameSource, EngineCheckDirectory: String;
+  ReuseInstalledGame: Boolean;
   SourceNeedsSdk, AdjacentSdkChecked: Boolean;
   SdkStatus: TNewStaticText;
   SdkDownloadButton, SdkFileButton, SdkRecheckButton: TNewButton;
   VerifiedSdkPath: String;
+
+#include "incremental-update.iss"
 
 function WinFileAttributes(Path: String): Cardinal;
   external 'GetFileAttributesW@kernel32.dll stdcall';
 
 function DefaultInstallDir(Param: String): String;
 begin
+#ifdef DisposableInstall
+  Result := ExpandConstant('{localappdata}\Programs\Crysis 2 VR Installer Test');
+#else
   Result := ExpandConstant('{localappdata}\Programs\Crysis 2 VR');
+#endif
 end;
 
 function FullPath(Path: String): String;
@@ -278,7 +287,8 @@ procedure InitializeWizard;
 var
   StatusTop, ButtonTop: Integer;
 begin
-  SourcePage := CreateInputDirPage(wpWelcome, 'Locate your original copy',
+  LoadPayloadManifest;
+  SourcePage := CreateInputDirPage(wpSelectDir, 'Locate your original copy',
     'Select the folder containing your original Crysis 2 installation.',
     'Setup copies the game files it needs into a separate Crysis 2 VR folder.',
     False, '');
@@ -324,12 +334,41 @@ function CheckEngineHash(Name, Expected: String): Boolean;
 var
   Path: String;
 begin
-  Path := AddBackslash(GameSource) + 'Bin64\' + Name;
-  Result := FileExists(Path);
+  Path := AddBackslash(EngineCheckDirectory) + 'Bin64\' + Name;
+  Result := FileExists(Path) and not PathHasReparsePoint(Path);
   if Result then Result := CompareText(GetSHA256OfFile(Path), Expected) = 0;
 end;
 
 #include "engine-checks.iss"
+#include "source-checks.iss"
+
+function HasGameArchives(Path: String): Boolean;
+begin
+  Path := AddBackslash(Path);
+  Result := FileExists(Path + 'system.cfg') and FileExists(Path + 'Engine\Engine.pak') and
+    FileExists(Path + 'gamecrysis2\GameData.pak') and FileExists(Path + 'gamecrysis2\Objects.pak') and
+    FileExists(Path + 'gamecrysis2\Scripts.pak') and FileExists(Path + 'gamecrysis2\Videos.pak') and
+    FileExists(Path + 'patch\patch1.pak');
+end;
+
+function HasProfileMarker(Target: String): Boolean;
+var
+  Marker: String;
+begin
+  Marker := AddBackslash(Target) + '.crysis2vr-profile';
+  Result := FileExists(Marker) and not PathHasReparsePoint(Marker);
+  if Result then
+    Result := CompareText(GetSHA256OfFile(Marker), '{#ProfileMarkerHash}') = 0;
+end;
+
+function CanReuseInstalledGame(Target: String): Boolean;
+begin
+  Result := False;
+  if not HasProfileMarker(Target) then Exit;
+  EngineCheckDirectory := AddBackslash(Target) + 'game';
+  if not HasGameArchives(EngineCheckDirectory) then Exit;
+  Result := VerifyEngineFiles = '';
+end;
 
 function ValidateSource: String;
 var
@@ -351,20 +390,17 @@ begin
   end;
   if Pos('1.9.', Version) <> 1 then
   begin
-    Result := 'This preview requires original Crysis 2 patched to version 1.9.';
+    Result := 'Crysis 2 VR requires the original Crysis 2 patched to version 1.9.';
     Exit;
   end;
 
-  Path := AddBackslash(GameSource);
-  if not FileExists(Path + 'system.cfg') or not FileExists(Path + 'Engine\Engine.pak') or
-    not FileExists(Path + 'gamecrysis2\GameData.pak') or not FileExists(Path + 'gamecrysis2\Objects.pak') or
-    not FileExists(Path + 'gamecrysis2\Scripts.pak') or not FileExists(Path + 'gamecrysis2\Videos.pak') or
-    not FileExists(Path + 'patch\patch1.pak') then
+  if not HasGameArchives(GameSource) then
   begin
     Result := 'Some original game files are missing. Verify Crysis 2 before starting Setup again.';
     Exit;
   end;
 
+  EngineCheckDirectory := GameSource;
   Result := VerifyEngineFiles;
   SourceNeedsSdk := Result <> '';
   if SourceNeedsSdk then
@@ -372,29 +408,29 @@ begin
       ' File to check: Bin64\' + Result;
 end;
 
-function ValidateDestination: String;
+function ValidateDestination(OriginalGame: String): String;
 var
-  Target, Marker: String;
+  Target: String;
 begin
   Result := '';
   Target := FullPath(WizardDirValue);
   if not IsLocalDrivePath(Target) or (Length(Target) <= 3) or PathHasReparsePoint(Target) then
     Result := 'Choose a separate folder on a local drive.'
-  else if PathIsWithin(Target, GameSource) or PathIsWithin(GameSource, Target) then
+  else if (OriginalGame <> '') and
+    (PathIsWithin(Target, OriginalGame) or PathIsWithin(OriginalGame, Target)) then
     Result := 'Choose a folder outside the original Crysis 2 installation.'
-  else
-  begin
-    Marker := AddBackslash(Target) + '.crysis2vr-profile';
-    if not IsEmptyOrMissingDir(Target) and
-      (PathHasReparsePoint(Marker) or not FileExists(Marker) or
-       (CompareText(GetSHA256OfFile(Marker), '{#ProfileMarkerHash}') <> 0)) then
-      Result := 'Choose a new or empty folder for your first installation.';
-  end;
+  else if not IsEmptyOrMissingDir(Target) and not HasProfileMarker(Target) then
+    Result := 'Choose an existing Crysis 2 VR folder or an empty folder for a new install.';
+end;
+
+function ShouldSkipPage(PageId: Integer): Boolean;
+begin
+  Result := (PageId = SourcePage.ID) and ReuseInstalledGame;
 end;
 
 function NextButtonClick(PageId: Integer): Boolean;
 var
-  Problem: String;
+  Problem, Advisory: String;
 begin
   Problem := '';
   if PageId = SourcePage.ID then
@@ -407,8 +443,42 @@ begin
       Result := False;
       Exit;
     end;
+    if Problem = '' then
+    begin
+      Advisory := SourceContentAdvisory;
+      if Advisory <> '' then
+      begin
+        Log('Source content advisory: ' + Advisory);
+        if not WizardSilent then
+        begin
+          Result := SuppressibleMsgBox(Advisory + #13#10#13#10 + 'Continue with this folder?',
+            mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDYES) = IDYES;
+          Exit;
+        end;
+      end;
+    end;
   end;
-  if PageId = wpSelectDir then Problem := ValidateDestination;
+  if PageId = wpSelectDir then
+  begin
+    ReuseInstalledGame := False;
+    Problem := ValidateDestination('');
+    if (Problem = '') and HasProfileMarker(FullPath(WizardDirValue)) then
+    begin
+      ReuseInstalledGame := CanReuseInstalledGame(FullPath(WizardDirValue));
+      Advisory := 'Setup found an existing Crysis 2 VR installation. ';
+      if ReuseInstalledGame then
+        Advisory := Advisory + 'Continuing will overwrite mod files that differ from this release.'
+      else
+        Advisory := Advisory + 'Continuing with repair will overwrite the installed game and mod files.';
+      Advisory := Advisory + #13#10#13#10 + 'Your saves and VR settings will be kept. Select OK to continue or Cancel to go back.';
+      Log(Advisory);
+      if not WizardSilent then
+      begin
+        Result := MsgBox(Advisory, mbConfirmation, MB_OKCANCEL or MB_DEFBUTTON2) = IDOK;
+        Exit;
+      end;
+    end;
+  end;
   Result := Problem = '';
   if not Result then
   begin
@@ -474,38 +544,54 @@ end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  Path: String;
+  Path, Target: String;
   Needed, Free, Total, Existing: Int64;
 begin
-  Result := ValidateSource;
+  Result := ValidateDestination('');
   if Result <> '' then Exit;
-  Result := ValidateDestination;
-  if Result <> '' then Exit;
-
-  Path := AddBackslash(GameSource);
-  Needed := 250 * 1024 * 1024;
-  if not FolderBytes(Path + 'Engine', Needed) or not FolderBytes(Path + 'gamecrysis2', Needed) or
-    not FolderBytes(Path + 'patch', Needed) or PathHasReparsePoint(Path + 'Bin64') then
-  begin
-    Result := 'Setup requires local game files. Check the original folders for missing directories or Windows links.';
-    Exit;
-  end;
+  Target := FullPath(WizardDirValue);
   Existing := 0;
-  if DirExists(WizardDirValue) and not FolderBytes(WizardDirValue, Existing) then
+  if DirExists(Target) and not FolderBytes(Target, Existing) then
   begin
     Result := 'Choose a destination without Windows links inside the installation folder.';
     Exit;
   end;
-  if not GetSpaceOnDisk64(ExtractFileDrive(WizardDirValue) + '\', Free, Total) or (Free < Needed) then
+  ReuseInstalledGame := CanReuseInstalledGame(Target);
+  if ReuseInstalledGame then
   begin
-    Result := 'The destination needs about 10 GB of free space for the game copy and bundled runtime.';
+    GameSource := FindOriginalGame;
+    Needed := PreparePayloadUpdate(Target);
+  end
+  else
+  begin
+    Result := ValidateSource;
+    if Result <> '' then Exit;
+    Result := ValidateDestination(GameSource);
+    if Result <> '' then Exit;
+    Path := AddBackslash(GameSource);
+    Needed := 250 * 1024 * 1024;
+    if not FolderBytes(Path + 'Engine', Needed) or not FolderBytes(Path + 'gamecrysis2', Needed) or
+      not FolderBytes(Path + 'patch', Needed) or PathHasReparsePoint(Path + 'Bin64') then
+    begin
+      Result := 'Setup requires local game files. Check the original folders for missing directories or Windows links.';
+      Exit;
+    end;
+    if not WriteGameConfig then
+    begin
+      Result := 'Setup could not prepare the separate game configuration.';
+      Exit;
+    end;
+  end;
+
+  if not GetSpaceOnDisk64(ExtractFileDrive(Target) + '\', Free, Total) or (Free < Needed) then
+  begin
+    Result := 'Setup needs ' + IntToStr((Needed + 1048575) div 1048576) + ' MB free in the destination.';
     Exit;
   end;
-  if not WriteGameConfig then Result := 'Setup could not prepare the separate game configuration.';
 end;
 
 procedure RegisterPreviousData(PreviousDataKey: Integer);
 begin
-  SetPreviousData(PreviousDataKey, 'OriginalGameDirectory', GameSource);
-
+  if GameSource <> '' then
+    SetPreviousData(PreviousDataKey, 'OriginalGameDirectory', GameSource);
 end;

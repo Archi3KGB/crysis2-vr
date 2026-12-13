@@ -3,6 +3,19 @@ using System.Runtime.InteropServices;
 using System.Numerics;
 
 internal readonly record struct StereoForearmPose(Vector3 Wrist, Vector3 Elbow, Vector3 Dorsal, float Radius);
+internal readonly record struct MenuDepthPair(Vector3 Left, Vector3 Right);
+internal readonly record struct RenderedMenuHand(Vector3[] Joints, Vector3 Elbow, float Scale)
+{
+    public const int JointCount = 21;
+
+    public RenderedMenuHand InTrackingSpace(Vector3 eyePosition, Quaternion eyeRotation)
+    {
+        var points = new Vector3[Joints.Length];
+        for (int i = 0; i < points.Length; i++)
+            points[i] = eyePosition + Vector3.Transform(Joints[i], eyeRotation);
+        return new(points, eyePosition + Vector3.Transform(Elbow, eyeRotation), Scale);
+    }
+}
 
 internal sealed unsafe class SharedStereoFrame : IDisposable
 {
@@ -10,7 +23,9 @@ internal sealed unsafe class SharedStereoFrame : IDisposable
     private const int OwnerPidOffset = 36, SerialOffset = 16, TokenOffset = 0;
     private readonly MemoryMappedFile map;
     private readonly MemoryMappedViewAccessor info;
-    private readonly nint texture, keyed;
+    private readonly nint device, texture, keyed;
+    private nint menuDepthResource;
+    private long menuDepthHandle;
     private readonly long openedToken;
     public readonly int Width, Height, Format;
     public nint Resource => texture;
@@ -36,6 +51,9 @@ internal sealed unsafe class SharedStereoFrame : IDisposable
         return ObservedEyeTick > 0 && age is >= 0 and <= 500;
     }
     public StereoForearmPose? Forearm { get; private set; }
+    public RenderedMenuHand? MenuHand { get; private set; }
+    public MenuDepthPair? MenuDepth { get; private set; }
+    public nint MenuDepthResource => menuDepthResource;
 
     public static bool HasPublishedFrame(int gamePid)
     {
@@ -52,6 +70,7 @@ internal sealed unsafe class SharedStereoFrame : IDisposable
 
     public SharedStereoFrame(nint device)
     {
+        this.device = device;
         map = MemoryMappedFile.OpenExisting(FrameMapName, MemoryMappedFileRights.Read);
         try
         {
@@ -105,7 +124,48 @@ internal sealed unsafe class SharedStereoFrame : IDisposable
         float radius = info.Capacity >= 88 && !Scoped && !Flat ? info.ReadSingle(84) : 0;
         Forearm = radius is >= 0.015f and <= 0.065f
             ? new StereoForearmPose(ReadVector(48), ReadVector(60), ReadVector(72), radius) : null;
+        MenuHand = null;
+        const int menuPointsOffset = 88, menuScaleOffset = menuPointsOffset + RenderedMenuHand.JointCount * 12;
+        float handScale = info.Capacity >= menuScaleOffset + 4 && Forearm.HasValue ? info.ReadSingle(menuScaleOffset) : 0;
+        if (handScale is >= 0.6f and <= 1.4f && Forearm is StereoForearmPose arm)
+        {
+            var points = new Vector3[RenderedMenuHand.JointCount];
+            for (int i = 0; i < points.Length; i++) points[i] = ReadVector(menuPointsOffset + i * 12);
+            if (Array.TrueForAll(points, p => p.LengthSquared() < 9)) MenuHand = new(points, arm.Elbow, handScale);
+        }
+        MenuDepth = null;
+        const int menuDepthTokenOffset = 344, menuDepthEyesOffset = 352;
+        long handle = info.Capacity >= menuDepthEyesOffset + 24 && !Flat && !Scoped
+            ? info.ReadInt64(menuDepthTokenOffset) : 0;
+        if (handle != 0)
+        {
+            Vector3 left = ReadVector(menuDepthEyesOffset), right = ReadVector(menuDepthEyesOffset + 12);
+            if (ValidDepth(left) && ValidDepth(right) && OpenMenuDepth(handle))
+                MenuDepth = new(left, right);
+        }
         return true;
+    }
+
+    private static bool ValidDepth(Vector3 depth) =>
+        depth.X is > 0.1f and < 5 && depth.Y is > 0.1f and < 5 && depth.Z is >= 1 and < 100000;
+
+    private bool OpenMenuDepth(long handle)
+    {
+        if (menuDepthHandle == handle) return menuDepthResource != 0;
+        if (menuDepthResource != 0) Marshal.Release(menuDepthResource);
+        menuDepthResource = 0;
+        menuDepthHandle = handle;
+        Guid textureId = new("6f15aaf2-d208-4e89-9ab4-489535d34f9c");
+        var open = (delegate* unmanaged<nint, nint, Guid*, nint*, int>)(*(nint**)device)[28];
+        nint resource = 0;
+        int result = open(device, (nint)handle, &textureId, &resource);
+        if (result >= 0)
+        {
+            menuDepthResource = resource;
+            Console.WriteLine("Weapon Setup received matched scene depth for both eyes.");
+        }
+        else Console.WriteLine($"Weapon Setup scene depth unavailable ({result:X8}).");
+        return menuDepthResource != 0;
     }
 
     private Vector3 ReadVector(long at) =>
@@ -127,6 +187,7 @@ internal sealed unsafe class SharedStereoFrame : IDisposable
 
     public void Dispose()
     {
+        if (menuDepthResource != 0) Marshal.Release(menuDepthResource);
         Marshal.Release(keyed);
         Marshal.Release(texture);
         info.Dispose();

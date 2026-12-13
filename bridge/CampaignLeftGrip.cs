@@ -92,8 +92,87 @@ internal static unsafe partial class Program
         }
     }
 
+    private struct CampaignSalute
+    {
+        private long? heldSince;
+        private bool active;
+
+        public bool Update(Pose? head, Pose? hand, bool available, float grip, uint fingers, long now)
+        {
+            uint index = fingers & 0xFFu;
+            if (!available || head is not Pose eyes || hand is not Pose wrist ||
+                (fingers & 0x100u) == 0 || !(grip >= (active ? 0.55f : 0.82f)) || index < (active ? 153u : 210u))
+            {
+                this = default;
+                return false;
+            }
+
+            // Once raised, keep the pose while both inputs are held so the player can turn the hand outward.
+            if (active) return true;
+            Vector3 toEyes = new(eyes.X - wrist.X, eyes.Y - wrist.Y, eyes.Z - wrist.Z);
+            var q = new Quaternion(wrist.Qx, wrist.Qy, wrist.Qz, wrist.Qw);
+            var view = new Quaternion(eyes.Qx, eyes.Qy, eyes.Qz, eyes.Qw);
+            float distance = toEyes.Length();
+            bool facing = distance is >= 0.22f and <= 0.65f && toEyes.Y is >= -0.20f and <= 0.34f &&
+                q.LengthSquared() is >= 0.98f and <= 1.02f && view.LengthSquared() is >= 0.98f and <= 1.02f &&
+                Vector3.Dot(Vector3.Transform(-Vector3.UnitZ, view), -toEyes) >= 0.18f &&
+                Vector3.Dot(Vector3.Transform(Vector3.UnitX, q), toEyes) >= 0.72f * distance &&
+                Vector3.Transform(-Vector3.UnitY, q).Y >= 0.60f;
+            if (!facing)
+            {
+                heldSince = null;
+                return false;
+            }
+            heldSince ??= now;
+            return active = now - heldSince.Value >= 150;
+        }
+    }
+
+    private static void VerifyCampaignSalute()
+    {
+        CampaignSalute salute = default;
+        Pose head = new() { Qw = 1 };
+        Pose palmIn = new() { Z = -0.38f, Y = -0.10f, Qx = 0.7071068f, Qz = 0.7071068f };
+        Pose palmOut = new() { Z = -0.38f, Y = -0.10f, Qx = 0.7071068f, Qz = -0.7071068f };
+        const uint triggerHeld = 0x1FF;
+        if (salute.Update(head, palmOut, true, 1, triggerHeld, 10) ||
+            salute.Update(head, palmOut, true, 1, triggerHeld, 300) ||
+            salute.Update(head, palmIn, true, 1, 0x100, 350) ||
+            salute.Update(head, palmIn, true, 1, triggerHeld, 400) ||
+            !salute.Update(head, palmIn, true, 1, triggerHeld, 550) ||
+            !salute.Update(head, palmOut, true, 1, triggerHeld, 600) ||
+            salute.Update(head, palmOut, true, 0.40f, triggerHeld, 650) ||
+            salute.Update(head, palmIn, false, 1, triggerHeld, 900) ||
+            salute.Update(head, palmIn, true, 1, triggerHeld, 950) ||
+            salute.Update(head, null, true, 1, triggerHeld, 1200))
+            throw new InvalidOperationException("The salute did not respect the palm pose, hold time, or release.");
+    }
+
+    private static void VerifyGrabGripRelease()
+    {
+        GrabGripRelease release = default;
+        const uint prop = 3528;
+        if (release.Update(0, true, true, true, 100) != 0 ||
+            release.Update(0, true, false, false, 160) != 0 ||
+            release.Update(prop, true, false, false, 220) != GrabGripRelease.Throw ||
+            release.Update(prop, true, false, false, 360) != 0)
+            throw new InvalidOperationException("A quick Left Grip release did not throw once after the pickup completed.");
+
+        release = default;
+        release.Update(prop, true, true, false, 500);
+        if (release.Update(prop, false, false, false, 530) != 0 ||
+            release.Update(prop, true, false, false, 560) != 0)
+            throw new InvalidOperationException("Losing controller tracking threw a prop.");
+        if (release.Update(prop, true, true, false, 700) != 0 ||
+            release.Update(prop, true, false, false, 750) != GrabGripRelease.Throw ||
+            release.Update(0, true, false, false, 770) != 0)
+            throw new InvalidOperationException("A held prop did not throw on release or the throw outlived the prop.");
+    }
+
     private static void VerifyCampaignHandGestures()
     {
+        VerifyGrabGripRelease();
+        VerifyCampaignSalute();
         Pose head = new() { Qw = 1 };
         Pose temple = new() { X = -0.20f, Qw = 1 };
         Pose belt = new() { X = -0.24f, Y = -0.66f, Z = -0.03f, Qw = 1 };

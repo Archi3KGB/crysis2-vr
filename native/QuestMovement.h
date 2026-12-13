@@ -35,6 +35,8 @@ static const DWORD g_questZoomMask = 0x20000;
 static const DWORD g_questWeaponMenuMask = 0x40000;
 static const DWORD g_questGrenadeMask = 0x80000;
 static const DWORD g_questFreeGripMask = 0x100000;
+static const DWORD g_questGrabThrowMask = 0x200000;
+static bool CampaignCanThrowHeldGrab(ULONGLONG now);
 static volatile LONG64 g_lastQuestZoomTick;
 static volatile LONG64 g_questWeaponMenuTick;
 static volatile LONG64 g_questFireModeDue;
@@ -217,7 +219,7 @@ static void ReadQuestStick(SHORT& x, SHORT& y, SHORT& turn, DWORD& buttons, SHOR
     pitch = (SHORT)(packet.pitch * 32767.0f);
     seat = packet.seat;
     buttons = packet.buttons & (g_questButtonMask | g_questFireMask | g_questZoomMask | g_questWeaponMenuMask |
-        g_questGrenadeMask | g_questFreeGripMask);
+        g_questGrenadeMask | g_questFreeGripMask | g_questGrabThrowMask);
     if (CampaignKeepsTrackedSequencePose() && (seat & 8u) == 0)
     {
         x = y = turn = pitch = 0;
@@ -290,12 +292,23 @@ static DWORD WINAPI ReadCampaignGamepad(DWORD user, MovementState* state)
         WORD questButtons = (WORD)(buttons & g_questButtonMask);
         if (buttons & g_questFreeGripMask) questButtons |= 0x4000;
         state->pad.buttons |= questButtons;
-        if (buttons & g_questZoomMask)
+        const ULONGLONG inputTick = GetTickCount64();
+        const bool holdingGrab = CampaignHeldGrab(inputTick) != 0;
+        if (!holdingGrab && (buttons & g_questZoomMask))
         {
             state->pad.leftTrigger = 255;
             InterlockedExchange64(&g_lastQuestZoomTick, (LONG64)GetTickCount64());
         }
-        RouteCampaignTrigger(buttons, state->pad, sequencePrompt);
+        RouteCampaignTrigger(holdingGrab ? buttons & ~g_questFireMask : buttons, state->pad, sequencePrompt);
+        if ((buttons & g_questGrabThrowMask) && CampaignCanThrowHeldGrab(inputTick))
+        {
+            state->pad.rightTrigger = 255;
+            if (!(g_previousButtons & g_questGrabThrowMask))
+            {
+                const char line[] = "Quest Left Grip release sent the native grab release.\n";
+                AppendTextFile("quest_movement.txt", line, sizeof(line) - 1);
+            }
+        }
         if ((buttons & g_questWeaponMenuMask) && !(g_previousButtons & g_questWeaponMenuMask))
             InterlockedExchange64(&g_questWeaponMenuTick, (LONG64)GetTickCount64());
         if ((buttons & g_questGrenadeMask) && !(g_previousButtons & g_questGrenadeMask))

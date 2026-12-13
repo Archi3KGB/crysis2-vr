@@ -12,7 +12,8 @@ internal static unsafe partial class Program
         bool WristHudEnabled = true, int WristHudOpacity = 90, int MenuScale = 100, int MenuDistanceCm = 148,
         bool InteractionPrompts = true, bool SceneSharpening = true, bool DepthOfField = false,
         int TurnMode = 0, int SnapTurnAngle = 30, int TurnSensitivity = 100, int Vignette = 0, bool FrameTiming = false,
-        bool RightStickMovement = false, int ControllerSmoothing = 0, int Haptics = 0)
+        bool RightStickMovement = false, int ControllerSmoothing = 0, int Haptics = 0,
+        VrButtonBindings? ButtonBindings = null, int SuitSelectorRaiseCm = 0)
     {
         // The SDK's standing stance has a 1.65 m viewOffset.
         private const int GameEyeCm = 165;
@@ -21,6 +22,9 @@ internal static unsafe partial class Program
         public const int MinCharacterSize = 72, MaxCharacterSize = 116;
         public const int DefaultSprintDelayMs = 1250;
         public const int MinRenderScale = 70, MaxRenderScale = 130;
+        public const int MaxSuitSelectorRaiseCm = 20;
+        [System.Text.Json.Serialization.JsonIgnore]
+        public VrButtonBindings Controls => ButtonBindings ?? VrButtonBindings.Default;
         public (int Width, int Height) RenderSize(bool packedStereo)
         {
             int scale = Math.Clamp(RenderScalePercent, MinRenderScale, MaxRenderScale);
@@ -71,12 +75,14 @@ internal static unsafe partial class Program
                         WristHudOpacity = Math.Clamp(profile.WristHudOpacity,55,100),
                         MenuScale = Math.Clamp(profile.MenuScale,80,130),
                         MenuDistanceCm = Math.Clamp(profile.MenuDistanceCm,90,200),
+                        SuitSelectorRaiseCm = Math.Clamp(profile.SuitSelectorRaiseCm, 0, MaxSuitSelectorRaiseCm),
                         TurnMode = Math.Clamp(profile.TurnMode,0,2),
                         SnapTurnAngle = profile.SnapTurnAngle is 15 or 30 or 45 or 60 or 90 ? profile.SnapTurnAngle : 30,
                         TurnSensitivity = Math.Clamp(profile.TurnSensitivity,50,150),
                         Vignette = Math.Clamp(profile.Vignette,0,3),
                         ControllerSmoothing = Math.Clamp(profile.ControllerSmoothing,0,2),
-                        Haptics = Math.Clamp(profile.Haptics,0,100)
+                        Haptics = Math.Clamp(profile.Haptics,0,100),
+                        ButtonBindings = profile.ButtonBindings is { } buttons && buttons.IsValid() ? buttons : null
                     };
             }
             catch (FileNotFoundException) { return new(); }

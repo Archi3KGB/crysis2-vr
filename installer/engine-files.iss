@@ -1,31 +1,31 @@
-Source: "{code:GetGameSource}\Bin64\atimgpud.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 217600; Flags: external ignoreversion
-Source: "{code:GetGameSource}\Bin64\Cry3DEngine.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 2932520; Flags: external ignoreversion
-Source: "{code:GetGameSource}\Bin64\CryAction.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 5119272; Flags: external ignoreversion
-Source: "{code:GetGameSource}\Bin64\CryAISystem.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 3518760; Flags: external ignoreversion
-Source: "{code:GetGameSource}\Bin64\CryAnimation.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 1862952; Flags: external ignoreversion
-Source: "{code:GetGameSource}\Bin64\CryEntitySystem.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 977704; Flags: external ignoreversion
-Source: "{code:GetGameSource}\Bin64\CryFont.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 350504; Flags: external ignoreversion
-Source: "{code:GetGameSource}\Bin64\CryGameCrysis2.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 11156264; Flags: external ignoreversion
-Source: "{code:GetGameSource}\Bin64\CryInput.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 92968; Flags: external ignoreversion
-Source: "{code:GetGameSource}\Bin64\CryMovie.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 511272; Flags: external ignoreversion
-Source: "{code:GetGameSource}\Bin64\CryNetwork.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 2100008; Flags: external ignoreversion
-Source: "{code:GetGameSource}\Bin64\CryPhysics.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 2229032; Flags: external ignoreversion
-Source: "{code:GetGameSource}\Bin64\CryRenderD3D11.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 3493160; Flags: external ignoreversion
-Source: "{code:GetGameSource}\Bin64\CryRenderD3D9.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 3593000; Flags: external ignoreversion
-Source: "{code:GetGameSource}\Bin64\CryRenderNULL.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 1063720; Flags: external ignoreversion
-Source: "{code:GetGameSource}\Bin64\CryScriptSystem.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 652584; Flags: external ignoreversion
-Source: "{code:GetGameSource}\Bin64\CrySoundSystem.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 827688; Flags: external ignoreversion
-Source: "{code:GetGameSource}\Bin64\CrySystem.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 5225768; Flags: external ignoreversion
-Source: "{code:GetGameSource}\Bin64\D3DCompiler_42.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 2582888; Flags: external ignoreversion
-Source: "{code:GetGameSource}\Bin64\d3dx10_42.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 523088; Flags: external ignoreversion
-Source: "{code:GetGameSource}\Bin64\d3dx11_42.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 285024; Flags: external ignoreversion
-Source: "{code:GetGameSource}\Bin64\D3DX9_42.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 2475352; Flags: external ignoreversion
-Source: "{code:GetGameSource}\Bin64\dbghelp.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 1305088; Flags: external ignoreversion
-Source: "{code:GetGameSource}\Bin64\fmod_event_net64.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 572416; Flags: external ignoreversion
-Source: "{code:GetGameSource}\Bin64\fmod_event64.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 528896; Flags: external ignoreversion
-Source: "{code:GetGameSource}\Bin64\fmodex64.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 1127424; Flags: external ignoreversion
-Source: "{code:GetGameSource}\Bin64\libTIFF64.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 562176; Flags: external ignoreversion
-Source: "{code:GetGameSource}\Bin64\SHAllocator.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 8192; Flags: external ignoreversion
-Source: "{code:GetGameSource}\Bin64\ToolkitPro1340vc90x64.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 8932352; Flags: external ignoreversion
-Source: "{code:GetGameSource}\Bin64\ToolkitPro1340vc90x64D.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 28357632; Flags: external ignoreversion
-Source: "{code:GetGameSource}\Bin64\xinput1_3.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 107368; Flags: external ignoreversion
+Source: "{code:GetGameSource}\Bin64\atimgpud.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 217600; Flags: external ignoreversion; Check: InstallOriginalGame
+Source: "{code:GetGameSource}\Bin64\Cry3DEngine.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 2932520; Flags: external ignoreversion; Check: InstallOriginalGame
+Source: "{code:GetGameSource}\Bin64\CryAction.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 5119272; Flags: external ignoreversion; Check: InstallOriginalGame
+Source: "{code:GetGameSource}\Bin64\CryAISystem.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 3518760; Flags: external ignoreversion; Check: InstallOriginalGame
+Source: "{code:GetGameSource}\Bin64\CryAnimation.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 1862952; Flags: external ignoreversion; Check: InstallOriginalGame
+Source: "{code:GetGameSource}\Bin64\CryEntitySystem.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 977704; Flags: external ignoreversion; Check: InstallOriginalGame
+Source: "{code:GetGameSource}\Bin64\CryFont.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 350504; Flags: external ignoreversion; Check: InstallOriginalGame
+Source: "{code:GetGameSource}\Bin64\CryGameCrysis2.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 11156264; Flags: external ignoreversion; Check: InstallOriginalGame
+Source: "{code:GetGameSource}\Bin64\CryInput.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 92968; Flags: external ignoreversion; Check: InstallOriginalGame
+Source: "{code:GetGameSource}\Bin64\CryMovie.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 511272; Flags: external ignoreversion; Check: InstallOriginalGame
+Source: "{code:GetGameSource}\Bin64\CryNetwork.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 2100008; Flags: external ignoreversion; Check: InstallOriginalGame
+Source: "{code:GetGameSource}\Bin64\CryPhysics.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 2229032; Flags: external ignoreversion; Check: InstallOriginalGame
+Source: "{code:GetGameSource}\Bin64\CryRenderD3D11.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 3493160; Flags: external ignoreversion; Check: InstallOriginalGame
+Source: "{code:GetGameSource}\Bin64\CryRenderD3D9.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 3593000; Flags: external ignoreversion; Check: InstallOriginalGame
+Source: "{code:GetGameSource}\Bin64\CryRenderNULL.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 1063720; Flags: external ignoreversion; Check: InstallOriginalGame
+Source: "{code:GetGameSource}\Bin64\CryScriptSystem.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 652584; Flags: external ignoreversion; Check: InstallOriginalGame
+Source: "{code:GetGameSource}\Bin64\CrySoundSystem.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 827688; Flags: external ignoreversion; Check: InstallOriginalGame
+Source: "{code:GetGameSource}\Bin64\CrySystem.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 5225768; Flags: external ignoreversion; Check: InstallOriginalGame
+Source: "{code:GetGameSource}\Bin64\D3DCompiler_42.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 2582888; Flags: external ignoreversion; Check: InstallOriginalGame
+Source: "{code:GetGameSource}\Bin64\d3dx10_42.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 523088; Flags: external ignoreversion; Check: InstallOriginalGame
+Source: "{code:GetGameSource}\Bin64\d3dx11_42.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 285024; Flags: external ignoreversion; Check: InstallOriginalGame
+Source: "{code:GetGameSource}\Bin64\D3DX9_42.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 2475352; Flags: external ignoreversion; Check: InstallOriginalGame
+Source: "{code:GetGameSource}\Bin64\dbghelp.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 1305088; Flags: external ignoreversion; Check: InstallOriginalGame
+Source: "{code:GetGameSource}\Bin64\fmod_event_net64.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 572416; Flags: external ignoreversion; Check: InstallOriginalGame
+Source: "{code:GetGameSource}\Bin64\fmod_event64.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 528896; Flags: external ignoreversion; Check: InstallOriginalGame
+Source: "{code:GetGameSource}\Bin64\fmodex64.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 1127424; Flags: external ignoreversion; Check: InstallOriginalGame
+Source: "{code:GetGameSource}\Bin64\libTIFF64.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 562176; Flags: external ignoreversion; Check: InstallOriginalGame
+Source: "{code:GetGameSource}\Bin64\SHAllocator.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 8192; Flags: external ignoreversion; Check: InstallOriginalGame
+Source: "{code:GetGameSource}\Bin64\ToolkitPro1340vc90x64.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 8932352; Flags: external ignoreversion; Check: InstallOriginalGame
+Source: "{code:GetGameSource}\Bin64\ToolkitPro1340vc90x64D.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 28357632; Flags: external ignoreversion; Check: InstallOriginalGame
+Source: "{code:GetGameSource}\Bin64\xinput1_3.dll"; DestDir: "{app}\game\Bin64"; ExternalSize: 107368; Flags: external ignoreversion; Check: InstallOriginalGame

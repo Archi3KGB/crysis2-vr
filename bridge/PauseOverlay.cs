@@ -331,7 +331,7 @@ internal static unsafe partial class Program
             if (anchor is Pose origin)
             {
                 bool modal = confirmation != null || page is Page.ExitConfirm or Page.QuitConfirm ||
-                    page == Page.Settings && settingsMenu.Restoring;
+                    page == Page.Settings && settingsMenu.ModalOpen;
                 var view = (page, page == Page.Detail ? detail?.Screen ?? 0 : 0,
                     page == Page.Settings ? settingsMenu.SectionName : "",
                     modal);
@@ -373,7 +373,7 @@ internal static unsafe partial class Program
                     Route(NativePauseCommand.Back, Page.Detail, now, language);
                     break;
                 case Page.Settings:
-                    if (settingsMenu.Back() == VrSettingsMenu.Command.Back) CloseVrSettings();
+                    if (settingsMenu.Back(profile) == VrSettingsMenu.Command.Back) CloseVrSettings();
                     break;
                 case Page.ExitConfirm: case Page.QuitConfirm: page = Page.Pause; status = ""; break;
                 case Page.Pause: resumeUntil = now + 100; break;
@@ -779,6 +779,17 @@ internal static unsafe partial class Program
                 throw new InvalidOperationException("Guide navigation did not cover all five topics.");
             settings.Select(settings.Hit(previousGuide), ref fit);
             if (settings.Hit(nextGuide) == 0) throw new InvalidOperationException("Guide Previous did not go back a page.");
+            settings.Select(settings.Hit(At(128, 125 + 66 * 4)), ref fit);
+            int raiseSuit = settings.Hit(At(1080, 397));
+            int lowerSuit = settings.Hit(At(830, 397));
+            if (settings.Select(lowerSuit, ref fit) != VrSettingsMenu.Command.None || fit.SuitSelectorRaiseCm != 0 ||
+                settings.Select(raiseSuit, ref fit) != VrSettingsMenu.Command.Save || fit.SuitSelectorRaiseCm != 2)
+                throw new InvalidOperationException("The suit selector height must start at the previous position and rise in two-centimeter steps.");
+            fit = fit with { SuitSelectorRaiseCm = VrFitProfile.MaxSuitSelectorRaiseCm };
+            if (settings.Select(raiseSuit, ref fit) != VrSettingsMenu.Command.None ||
+                settings.Select(lowerSuit, ref fit) != VrSettingsMenu.Command.Save ||
+                fit.SuitSelectorRaiseCm != VrFitProfile.MaxSuitSelectorRaiseCm - 2)
+                throw new InvalidOperationException("The suit selector height must cap the range and allow lowering.");
             settings.Select(settings.Hit(At(128,125+66*5)),ref fit);
             settings.Select(settings.Hit(At(928, 400)), ref fit);
             if (fit.RenderScalePercent != 115) throw new InvalidOperationException("The Quality badge did not select its preset.");
@@ -792,6 +803,56 @@ internal static unsafe partial class Program
             settings.Select(settings.Hit(At(1000,670)),ref fit);
             if(settings.Select(settings.Hit(At(770,445)),ref fit)!=VrSettingsMenu.Command.Restore || fit!=new VrFitProfile())
                 throw new InvalidOperationException("Restore confirmation did not reset preferences.");
+            settings.Select(settings.Hit(At(128, 521)), ref fit);
+            settings.Select(settings.Hit(At(660, 517)), ref fit);
+            int chooseB = settings.Hit(At(900, 230));
+            if (chooseB == 0) throw new InvalidOperationException("Sprint row did not open the button picker.");
+            using (var preview = settings.Draw(fit, chooseB, VrLanguage.English, ""))
+                preview.Save(Path.Combine(directory, "rebind-picker.png"), ImageFormat.Png);
+            if (settings.Select(chooseB, ref fit) != VrSettingsMenu.Command.None || !settings.ModalOpen ||
+                fit.Controls != VrButtonBindings.Default)
+                throw new InvalidOperationException("An occupied button must ask before changing either action.");
+            using (var preview = settings.Draw(fit, 0, VrLanguage.English, ""))
+                preview.Save(Path.Combine(directory, "rebind-conflict.png"), ImageFormat.Png);
+            settings.Select(settings.Hit(At(560, 445)), ref fit);
+            if (settings.ModalOpen || fit.Controls != VrButtonBindings.Default || settings.Hit(At(900, 230)) != chooseB)
+                throw new InvalidOperationException("Cancel must leave both controls assigned and return to the picker.");
+            settings.Select(chooseB, ref fit);
+            if (settings.Select(settings.Hit(At(770, 445)), ref fit) != VrSettingsMenu.Command.Save ||
+                fit.Controls.Sprint != VrButton.B || fit.Controls.Cycle != VrButton.Unbound)
+                throw new InvalidOperationException("Confirm must reassign the button and clear its previous action.");
+            if (settings.Select(settings.Hit(At(340, 668)), ref fit) != VrSettingsMenu.Command.None || !settings.ModalOpen)
+                throw new InvalidOperationException("Back must warn before leaving with an unbound action.");
+            using (var preview = settings.Draw(fit, 0, VrLanguage.English, ""))
+                preview.Save(Path.Combine(directory, "rebind-unbound.png"), ImageFormat.Png);
+            if (settings.Select(settings.Hit(At(770, 445)), ref fit) != VrSettingsMenu.Command.Back)
+                throw new InvalidOperationException("Leave anyway must close settings.");
+            string profilePath = Path.Combine(directory, $"rebind-profile-{Environment.ProcessId}.json");
+            fit = fit with { SuitSelectorRaiseCm = 8 };
+            try
+            {
+                fit.Save(profilePath);
+                var saved = VrFitProfile.Load(profilePath);
+                if (saved.Controls != fit.Controls || saved.SuitSelectorRaiseCm != fit.SuitSelectorRaiseCm)
+                    throw new InvalidOperationException("Button assignments and selector height must survive a settings reload.");
+                (fit with { RenderScalePercent = 105, SuitSelectorRaiseCm = 100,
+                    ButtonBindings = fit.Controls with { Cycle = VrButton.B } }).Save(profilePath);
+                var recovered = VrFitProfile.Load(profilePath);
+                if (recovered.Controls != VrButtonBindings.Default || recovered.RenderScalePercent != 105 ||
+                    recovered.SuitSelectorRaiseCm != VrFitProfile.MaxSuitSelectorRaiseCm)
+                    throw new InvalidOperationException("An invalid binding map must leave unrelated settings intact.");
+            }
+            finally { File.Delete(profilePath); }
+            settings.Select(settings.Hit(At(660, 385)), ref fit);
+            if (settings.Select(settings.Hit(At(475, 381)), ref fit) != VrSettingsMenu.Command.Save ||
+                fit.Controls.Cycle != VrButton.LeftStick || settings.Back(fit) != VrSettingsMenu.Command.Back)
+                throw new InvalidOperationException("Assigning a free button must resolve the exit warning.");
+            fit = fit with { RenderScalePercent = 105, RightStickMovement = true };
+            settings.Select(settings.Hit(At(1000, 670)), ref fit);
+            if (settings.Select(settings.Hit(At(770, 445)), ref fit) != VrSettingsMenu.Command.Save ||
+                fit.Controls != VrButtonBindings.Default || fit.RightStickMovement || fit.RenderScalePercent != 105 ||
+                fit.SuitSelectorRaiseCm != 8)
+                throw new InvalidOperationException("Reset controls must preserve non-control settings.");
             using var feed=new PauseDetailFeed("");
             foreach (string line in new[]{
                 "reset","addScreen\t-500\t0\t\t10\t@menu_header_loadmenu","saveRow\tdefault_11_AlienVessel_474.CSF\t2026-11-29 13:47","commit\t29\t100"})
@@ -815,7 +876,7 @@ internal static unsafe partial class Program
                 throw new InvalidOperationException("First-run brightness must use its own Apply action.");
             using var brightness = game.Draw(feed.Latest, apply, VrLanguage.English, "", true);
             brightness.Save(Path.Combine(directory,"first-run-brightness.png"), ImageFormat.Png);
-            Console.WriteLine("Passed VR settings and the five help topics, first-run brightness Apply, English and Russian rendering, animated controller hit targets, preset badges, and checkpoint and restore confirmations.");
+            Console.WriteLine("Passed VR settings, guide, button reassignment and exit warnings, settings persistence, first-run brightness Apply, bilingual rendering, controller hit targets, presets, and confirmations.");
             return 0;
         }
 

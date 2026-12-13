@@ -7,6 +7,8 @@ internal static unsafe partial class Program
     private struct SuitGesture
     {
         private const long HoldMilliseconds = 150;
+        private const long InputGraceMilliseconds = 180;
+        public const long ConfirmationMilliseconds = 600;
         private const float SelectDistance = 0.05f;
         private const float ClearDistance = 0.035f;
         private static readonly Vector2 CloakDirection = Vector2.Normalize(new(2, -3));
@@ -14,20 +16,23 @@ internal static unsafe partial class Program
         private long pressedAt, pulseUntil, confirmationUntil;
         private uint pulse;
         private Vector3 origin, right;
-        private Pose anchor;
+        private Quaternion menuRotation;
         public bool Held { get; private set; }
-        public Pose? Panel { get; private set; }
+        public Quaternion? PanelRotation { get; private set; }
         public SuitChoice Choice { get; private set; }
         public bool Confirmed => confirmationUntil != 0;
+        public long? ConfirmationElapsed(long now) =>
+            Confirmed ? now - (confirmationUntil - ConfirmationMilliseconds) : null;
+        public bool ConfirmationBlocksInput(long now) => ConfirmationElapsed(now) is >= 0 and < InputGraceMilliseconds;
 
         public uint Update(bool active, bool pressed, long now, Vector3? hand, Pose? head,
-            bool menuOpen, bool upgradesOpen)
+            bool menuOpen, bool upgradesOpen, bool allowArmorTap = true)
         {
             if (!active || (menuOpen && !upgradesOpen)) { this = default; return 0; }
             if (Confirmed && (pressed || now >= confirmationUntil || menuOpen))
             {
                 confirmationUntil = 0;
-                Panel = null;
+                PanelRotation = null;
                 Choice = SuitChoice.None;
             }
             if (!pressed) armed = true;
@@ -38,22 +43,27 @@ internal static unsafe partial class Program
                 Held = true;
                 pressedAt = now;
                 closingUpgrades = upgradesOpen;
+                Pose level = default;
                 canSelect = !menuOpen && hand.HasValue && head.HasValue &&
-                    PlaceLevelPanel(head.Value, 1.35f, -0.08f, out anchor, out right);
-                if (canSelect) origin = hand.Value;
+                    PlaceLevelPanel(head.Value, 0f, 0f, out level, out right);
+                if (canSelect)
+                {
+                    origin = hand.Value;
+                    menuRotation = new Quaternion(0f, level.Qy, 0f, level.Qw);
+                }
             }
 
             if (Held && (!hand.HasValue || !head.HasValue))
             {
                 canSelect = false;
-                Panel = null;
+                PanelRotation = null;
                 Choice = SuitChoice.None;
             }
 
             long elapsed = now - pressedAt;
             if (pressed && Held && canSelect && elapsed >= HoldMilliseconds)
             {
-                Panel = anchor;
+                PanelRotation = menuRotation;
                 var movement = hand.Value - origin;
                 var delta = new Vector2(Vector3.Dot(movement, right), movement.Y);
                 Choice = Pick(delta, Choice);
@@ -65,14 +75,14 @@ internal static unsafe partial class Program
                 {
                     if (upgradesOpen) Emit(SuitChoice.Upgrades, now);
                 }
-                else if (!menuOpen && elapsed < HoldMilliseconds) Emit(SuitChoice.Armor, now);
+                else if (!menuOpen && elapsed < HoldMilliseconds && allowArmorTap) Emit(SuitChoice.Armor, now);
                 else if (!menuOpen && canSelect) Emit(Choice, now);
                 Held = false;
-                if (!menuOpen && Panel.HasValue && Choice is SuitChoice.Armor or SuitChoice.Cloak)
-                    confirmationUntil = now + 180;
+                if (!menuOpen && PanelRotation.HasValue && Choice is SuitChoice.Armor or SuitChoice.Cloak)
+                    confirmationUntil = now + ConfirmationMilliseconds;
                 else
                 {
-                    Panel = null;
+                    PanelRotation = null;
                     Choice = SuitChoice.None;
                 }
             }

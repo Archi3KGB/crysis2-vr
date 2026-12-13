@@ -128,6 +128,7 @@ static void PublishSharedSceneFrame(void* chain, bool world, LONG64 key, ULONGLO
             const CopyRegion copy = (CopyRegion)context[46];
             copy(g_stereoFrameContext, g_stereoFrameTexture, 0, 0, 0, 0, right, 0, NULL);
             copy(g_stereoFrameContext, g_stereoFrameTexture, 0, desc.width, 0, 0, left, 0, NULL);
+            PublishMenuDepth(world, key, RendererCommandSlot(g_stereoPresentRenderer));
             ((FlushStereoContext)context[111])(g_stereoFrameContext);
             g_stereoFrameInfo->observedEyeTick = tick;
             g_stereoFrameInfo->eyeKey = key;

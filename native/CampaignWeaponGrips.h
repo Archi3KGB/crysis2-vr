@@ -6,6 +6,7 @@ struct WeaponGrip
 {
     ArmJoint right, left;
     WeaponSupportStyle support;
+    ArmVector leftPalmOffset; // Visual fit in weapon space. The two-handed aim pivot uses left.point.
 };
 
 static const WeaponGrip g_grendelGrip = {
@@ -72,7 +73,7 @@ static const struct WeaponGripEntry
             ArmVector(0.03098f, -0.07796f, -0.12199f)),
         ArmJoint(ArmRotation(ArmVector(0.71641f, 0.25415f, 0.34578f), 0.55008f),
             ArmVector(0.00001f, 0.27753f, -0.06560f)),
-        WeaponSupportForegrip}},
+        WeaponSupportForegrip, ArmVector(-0.01333f, 0.0f, 0.0f)}},
     {"Marshall", {
         ArmJoint(ArmRotation(ArmVector(0.01544f, -0.03519f, 0.56434f), 0.82465f),
             ArmVector(0.03441f, -0.26810f, -0.11026f)),

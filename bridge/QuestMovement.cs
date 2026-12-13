@@ -97,23 +97,62 @@ internal static unsafe partial class Program
         }
     }
 
+    private struct GrabGripRelease
+    {
+        public const uint Throw = 0x200000;
+        private uint held;
+        private long pickupUntil, throwUntil;
+        private bool armed;
+
+        public uint Update(uint prop, bool active, bool squeezed, bool pickingUp, long now)
+        {
+            if (!active)
+            {
+                this = default;
+                return 0;
+            }
+            if (prop == 0 && pickingUp && squeezed) pickupUntil = now + 1200;
+            if (prop != held)
+            {
+                held = prop;
+                armed = prop != 0 && now < pickupUntil;
+                throwUntil = 0;
+                if (prop != 0) pickupUntil = 0;
+            }
+            if (prop == 0) return 0;
+            if (squeezed) armed = true;
+            else if (armed)
+            {
+                armed = false;
+                throwUntil = now + 120;
+            }
+            return now < throwUntil ? Throw : 0;
+        }
+    }
+
     private sealed class QuestMovement : IDisposable
     {
         private readonly nint instance, session;
         private readonly QuestStickPublisher publisher;
         public (float X, float Y, float Turn) LastPublishedStick => publisher.LastPublishedStick;
-        private nint actionSet, moveAction, turnAction, rightStickClickAction, gripAction, gripSpace, aimAction, aimSpace;
-        private nint supportAction, supportSpace;
+        private nint actionSet, moveAction, turnAction, rightStickClickAction, recoveryMenuAction, gripAction, gripSpace, aimAction, aimSpace;
+        private nint supportAction, supportSpace, suitThumbRestAction, leftAimAction, leftAimSpace;
         private readonly nint[] indexTravel = new nint[2], indexTouch = new nint[2], thumbTouch = new nint[2];
         private readonly FingerInputFilter[] indexFilter = new FingerInputFilter[2], thumbFilter = new FingerInputFilter[2];
         private bool fingerBindings, fingerInputReported;
         private RifleSupportGrip support;
+        private GrabGripRelease grabRelease;
         private SuitGesture suitGesture;
         private ButtonLatch legacySuit;
-        public Pose? SuitPanel => suitGesture.Panel;
+        private bool suitFromThumbRest;
+        public bool TouchSuitAvailable { get; private set; }
+        public Quaternion? SuitPanelRotation => suitGesture.PanelRotation;
         public SuitChoice HighlightedSuitChoice => suitGesture.Choice;
-        public bool SuitSelectionConfirmed => suitGesture.Confirmed;
+        public long? SuitConfirmationElapsed(long now) => suitGesture.ConfirmationElapsed(now);
         public Pose? RightAim { get; private set; }
+        public Pose? LeftMenuAim { get; private set; }
+        public bool WeaponMenuClose { get; private set; }
+        private MenuTriggerLatch weaponMenuCloseLatch;
         public Pose? RifleAim { get; private set; }
         public Pose? RightGrip { get; private set; }
         public Pose? LeftGrip { get; private set; }
@@ -127,14 +166,17 @@ internal static unsafe partial class Program
         public uint RightFingers { get; private set; }
         public uint LeftFingers { get; private set; }
         public bool HoldingGrenade => leftGesture.HoldingGrenade;
+        public bool LeftSalute { get; private set; }
         private bool leftSqueezeHeld;
         private CampaignLeftGrip leftGesture;
+        private CampaignSalute salute;
         private long meleeUntil;
         private bool clickArmed, clickHeld;
         private uint clickRoute;
         private const uint FireMode = 0x0004; // Stock gamepad D-pad left.
         private CampaignPunch leftPunch, rightPunch;
         public ButtonState MenuTrigger { get; private set; }
+        private bool zoomNeedsRelease = true;
         public bool NativeMenuBack { get; private set; }
         private ButtonLatch nativeAccept, nativeCancel;
         private PauseInput pauseInput;
@@ -154,6 +196,8 @@ internal static unsafe partial class Program
         private const uint Crouch = 0x2000;
         private AutoSprint autoSprint;
         private LoweredWeaponSprint loweredWeaponSprint;
+        private ManualSprint manualSprint;
+        private VrButtonBindings previousGameplayControls = VrButtonBindings.Default;
         private SnapSteering snapSteering;
         private nint leftHaptic, rightHaptic;
         private bool previousFire;
@@ -177,7 +221,8 @@ internal static unsafe partial class Program
         private const int VisorButtonIndex = 2, ZoomButtonIndex = 7, TriggerButtonIndex = 8;
         private static readonly ButtonBinding RifleItemButton = new("Switch weapon / hold for explosives", "/user/hand/right/input/b/click",
             0x8000, 0x0008, 350, UpgradesTap: 0x0020, SeparateTaps: true);
-        private static readonly ButtonBinding SuitButton = new("Suit controls / mounted controls", "/user/hand/left/input/thumbstick/click", 0x0100, 0x0020, 150);
+        private static readonly ButtonBinding SuitButton = new("Sprint / suit fallback / mounted controls", "/user/hand/left/input/thumbstick/click", 0x0100, 0x0020, 150);
+        private const string SuitThumbRestPath = "/user/hand/left/input/thumbrest/touch";
         private static readonly ButtonBinding RightStickClick = new("Fire mode / contextual melee / close Weapon Setup", "/user/hand/right/input/thumbstick/click", 0);
         private static readonly ButtonBinding InteractButton = new("Foregrip / pick up / interact", "/user/hand/left/input/squeeze/value", Interact);
         private static readonly ButtonBinding AimZoomButton = new("Weapon sights / visor zoom", "/user/hand/left/input/trigger/value", Zoom);
@@ -230,6 +275,23 @@ internal static unsafe partial class Program
             }
         }
 
+        private struct ManualSprint
+        {
+            private MenuTriggerLatch click;
+            private bool running;
+
+            public bool Update(bool allowed, ButtonState button)
+            {
+                bool pressed = click.TryPress(button.Active != 0, button.Pressed != 0);
+                if (!allowed || button.Active == 0) return running = false;
+                if (pressed) running = !running;
+                return running;
+            }
+        }
+
+        private static ButtonState ChooseSuitInput(ButtonState thumbRest, ButtonState stickClick, bool moving)
+            => thumbRest.Active != 0 ? thumbRest : moving ? default : stickClick;
+
         private struct ButtonLatch
         {
             private bool armed, held, holdSent;
@@ -281,7 +343,11 @@ internal static unsafe partial class Program
 
             public (uint Button, bool Back) Update(PauseRoute next, ButtonState physical, long now)
             {
-                if (next != route) pulseUntil = 0;
+                if (next != route)
+                {
+                    pulseUntil = 0;
+                    physicalPress = default;
+                }
                 route = next;
                 bool pressed = physicalPress.TryPress(physical.Active != 0, physical.Pressed != 0);
                 if (pressed && route is PauseRoute.Gameplay or PauseRoute.NativeMenu) pulseUntil = now + 90;
@@ -462,6 +528,22 @@ internal static unsafe partial class Program
                 loweredSprint.Update(true, true, lowAim, Vector2.Zero))
                 throw new InvalidOperationException("Lower-weapon sprint requires locomotion, stick input and a tracked foregrip.");
 
+            ButtonState released = new() { Active = 1 };
+            ButtonState pressed = new() { Active = 1, Pressed = 1 };
+            ManualSprint manual = default;
+            if (manual.Update(true, pressed) || manual.Update(true, released) ||
+                !manual.Update(true, pressed) || !manual.Update(true, released) ||
+                manual.Update(true, pressed) || manual.Update(true, released) ||
+                !manual.Update(true, pressed) || manual.Update(false, pressed) ||
+                manual.Update(true, pressed) || manual.Update(true, released) ||
+                !manual.Update(true, pressed) || manual.Update(true, default))
+                throw new InvalidOperationException("Manual sprint did not toggle or clear with locomotion and input loss.");
+            if (ChooseSuitInput(released, pressed, moving: false).Pressed != 0 ||
+                ChooseSuitInput(pressed, released, moving: true).Pressed == 0 ||
+                ChooseSuitInput(default, pressed, moving: true).Active != 0 ||
+                ChooseSuitInput(default, pressed, moving: false).Pressed == 0)
+                throw new InvalidOperationException("Thumb-rest selection and the stationary stick fallback must keep sprint separate.");
+
             var crouch = new PhysicalCrouch();
             var fit = new VrFitProfile(StandingEyeCm: 165);
             var standing = new NativeStance(1.65f, true);
@@ -485,13 +567,13 @@ internal static unsafe partial class Program
                 RightStickClick.Path != "/user/hand/right/input/thumbstick/click" ||
                 Buttons.Count(binding => binding.Path == SuitButton.Path) != 1 ||
                 Buttons.Any(binding => binding.Path == RightStickClick.Path))
-                throw new InvalidOperationException("Suit and Weapon Setup must use separate stick-click bindings.");
+                throw new InvalidOperationException("Sprint, suit fallback, and Weapon Setup must keep their respective stick clicks.");
             ButtonLatch click = default;
             var detach = SuitButton with { Tap = Melee, Hold = 0 };
             click.Update(detach, 1, 0, 2000);
             if (click.Update(detach, 1, 1, 2100) != Melee || click.Update(detach, 1, 0, 2200) != 0)
                 throw new InvalidOperationException("The mounted-gun detach route did not preserve held left-stick input.");
-            Console.WriteLine("Timed forward sprint, lowered-weapon sprint in all directions, crouch, suit controls and mounted detach passed.");
+            Console.WriteLine("Manual sprint, automatic sprint, crouch, thumb-rest suit input, and mounted detach passed.");
         }
 
         public static void VerifyButtonRoutes()
@@ -575,7 +657,7 @@ internal static unsafe partial class Program
                 throw new InvalidOperationException("The rifle grip or B button routing failed.");
         }
 
-        public QuestMovement(nint instance, nint session, bool suitSelector, bool bindRightAim, bool bindSupport)
+        public QuestMovement(nint instance, nint session, bool suitSelector, bool bindRightAim, bool bindSupport, bool touchPlus)
         {
             this.instance = instance;
             this.session = session;
@@ -589,9 +671,10 @@ internal static unsafe partial class Program
                 turnAction = CreateAction("turn", "Turn", 3);
                 rightStickClickAction = CreateAction($"button_{RightStickActionIndex}", RightStickClick.Name, 1);
                 bool bindLeftGrip = suitSelector || bindSupport;
-                int bindingCount = 5 + Buttons.Length + (suitSelector ? 1 : 0) + (bindRightAim ? 1 : 0) + (bindLeftGrip ? 1 : 0);
+                int bindingCount = 6 + Buttons.Length + (suitSelector ? 1 : 0) + (bindRightAim ? 2 : 0) + (bindLeftGrip ? 1 : 0);
                 const int fingerBindingCount = 12;
-                SuggestedBinding* bindings = stackalloc SuggestedBinding[bindingCount + (bindSupport ? fingerBindingCount : 0)];
+                SuggestedBinding* bindings = stackalloc SuggestedBinding[bindingCount + (suitSelector ? 1 : 0) +
+                    (bindSupport ? fingerBindingCount : 0)];
                 bindings[0] = new SuggestedBinding { Action = moveAction, Path = ToPath("/user/hand/left/input/thumbstick") };
                 bindings[1] = new SuggestedBinding { Action = turnAction, Path = ToPath("/user/hand/right/input/thumbstick") };
                 bindings[2] = new SuggestedBinding { Action = rightStickClickAction, Path = ToPath(RightStickClick.Path) };
@@ -607,6 +690,9 @@ internal static unsafe partial class Program
                     bindings[3 + i] = new SuggestedBinding { Action = action, Path = ToPath(button.Path) };
                 }
                 int nextBinding = 3 + Buttons.Length;
+                recoveryMenuAction = CreateAction("recovery_menu", "Open pause menu", 1);
+                bindings[nextBinding++] = new SuggestedBinding
+                    { Action = recoveryMenuAction, Path = ToPath("/user/hand/left/input/menu/click") };
                 if (suitSelector)
                 {
                     gripAction = CreateAction("suit_hand_position", "Right hand grip position", 4);
@@ -616,6 +702,8 @@ internal static unsafe partial class Program
                 {
                     aimAction = CreateAction("upgrade_aim", "Right-hand aim", 4);
                     bindings[nextBinding++] = new SuggestedBinding { Action = aimAction, Path = ToPath("/user/hand/right/input/aim/pose") };
+                    leftAimAction = CreateAction("weapon_menu_aim", "Left-hand Weapon Setup pointer", 4);
+                    bindings[nextBinding++] = new SuggestedBinding { Action = leftAimAction, Path = ToPath("/user/hand/left/input/aim/pose") };
                 }
                 if (bindLeftGrip)
                 {
@@ -626,7 +714,12 @@ internal static unsafe partial class Program
                 rightHaptic=CreateAction("right_vibration","Right controller vibration",100);
                 bindings[nextBinding++]=new SuggestedBinding {Action=leftHaptic,Path=ToPath("/user/hand/left/output/haptic")};
                 bindings[nextBinding++]=new SuggestedBinding {Action=rightHaptic,Path=ToPath("/user/hand/right/output/haptic")};
-                var profile = new BindingProfile { Type = 51, Profile = ToPath("/interaction_profiles/oculus/touch_controller"), Count = (uint)bindingCount, Bindings = bindings };
+                if (suitSelector)
+                {
+                    suitThumbRestAction = CreateAction("suit_thumb_rest", "Suit selector thumb rest", 1);
+                    bindings[nextBinding++] = new SuggestedBinding { Action = suitThumbRestAction, Path = ToPath(SuitThumbRestPath) };
+                }
+                int suitBindingCount = nextBinding;
                 if (bindSupport)
                 {
                     for (int side = 0; side < 2; ++side)
@@ -642,16 +735,12 @@ internal static unsafe partial class Program
                         foreach (string thumbControl in new[] { "thumbstick", "thumbrest", right ? "a" : "x", right ? "b" : "y" })
                             bindings[nextBinding++] = new SuggestedBinding { Action = thumbTouch[side], Path = ToPath($"{inputPath}/{thumbControl}/touch") };
                     }
-                    profile.Count = (uint)nextBinding;
-                    int suggestion = xrSuggestInteractionProfileBindings(instance, &profile);
-                    fingerBindings = suggestion == 0;
-                    if (!fingerBindings) Console.WriteLine($"Touch finger bindings unavailable ({suggestion}). Using the standard controller poses.");
                 }
-                if (!fingerBindings)
-                {
-                    profile.Count = (uint)bindingCount;
-                    Check(xrSuggestInteractionProfileBindings(instance, &profile), "Bind the Quest controls", instance);
-                }
+                fingerBindings = SuggestControllerBindings("/interaction_profiles/oculus/touch_controller", bindings,
+                    bindingCount, suitBindingCount, nextBinding, required: true);
+                if (touchPlus)
+                    fingerBindings |= SuggestControllerBindings("/interaction_profiles/meta/touch_controller_plus", bindings,
+                        bindingCount, suitBindingCount, nextBinding, required: false);
                 nint set = actionSet;
                 var attach = new AttachActionSets { Type = 60, Count = 1, Sets = &set };
                 Check(xrAttachSessionActionSets(session, &attach), "Attach movement action set", instance);
@@ -664,6 +753,8 @@ internal static unsafe partial class Program
                 {
                     var space = new ActionSpaceCreate { Type = 38, Action = aimAction, Pose = new Pose { Qw = 1 } };
                     Check(xrCreateActionSpace(session, &space, out aimSpace), "Create the upgrades pointer space", instance);
+                    space.Action = leftAimAction;
+                    Check(xrCreateActionSpace(session, &space, out leftAimSpace), "Create the Weapon Setup pointer space", instance);
                 }
                 if (bindLeftGrip)
                 {
@@ -677,10 +768,32 @@ internal static unsafe partial class Program
             {
                 if (supportSpace != 0) xrDestroySpace(supportSpace);
                 if (aimSpace != 0) xrDestroySpace(aimSpace);
+                if (leftAimSpace != 0) xrDestroySpace(leftAimSpace);
                 if (gripSpace != 0) xrDestroySpace(gripSpace);
                 xrDestroyActionSet(actionSet);
                 throw;
             }
+        }
+
+        private bool SuggestControllerBindings(string path, SuggestedBinding* bindings, int standardCount,
+            int suitCount, int fullCount, bool required)
+        {
+            var profile = new BindingProfile { Type = 51, Profile = ToPath(path), Count = (uint)fullCount, Bindings = bindings };
+            int result = xrSuggestInteractionProfileBindings(instance, &profile);
+            if (result == 0) return fullCount > suitCount;
+            if (fullCount > suitCount)
+            {
+                profile.Count = (uint)suitCount;
+                if (xrSuggestInteractionProfileBindings(instance, &profile) == 0) return false;
+            }
+            if (suitCount > standardCount)
+            {
+                profile.Count = (uint)standardCount;
+                result = xrSuggestInteractionProfileBindings(instance, &profile);
+            }
+            if (required) Check(result, "Bind the Quest controls", instance);
+            else if (result != 0) Console.WriteLine($"Touch Plus profile unavailable ({result}).");
+            return false;
         }
 
         private nint CreateAction(string name, string localizedName, int type)
@@ -708,6 +821,33 @@ internal static unsafe partial class Program
             Check(xrGetActionStateBoolean(session, &request, &response), $"Read {name} action", instance);
             return response;
         }
+
+        private ButtonState ReadPhysicalButton(VrButton button, string name)
+        {
+            nint action = button switch
+            {
+                VrButton.A => buttonActions[0],
+                VrButton.B => buttonActions[ExplosivesButtonIndex],
+                VrButton.X => buttonActions[VisorButtonIndex],
+                VrButton.Y => buttonActions[PauseButtonIndex],
+                VrButton.LeftStick => buttonActions[SuitClickIndex],
+                VrButton.RightStick => rightStickClickAction,
+                _ => 0
+            };
+            return action != 0 ? ReadButton(action, name) : default;
+        }
+
+        private static VrControl? RebindableButton(int index) => index switch
+        {
+            0 => VrControl.Reload,
+            ExplosivesButtonIndex => VrControl.Cycle,
+            VisorButtonIndex => VrControl.Visor,
+            _ => null
+        };
+
+        private ButtonState ReadOnFootButton(int index, string name, VrButtonBindings controls)
+            => RebindableButton(index) is VrControl action ? ReadPhysicalButton(controls.For(action), name) :
+                ReadButton(buttonActions[index], name);
 
         private GripState ReadGrip(nint action, string side)
         {
@@ -753,7 +893,7 @@ internal static unsafe partial class Program
         }
 
         private uint ReadButtons(uint pressed, long now, bool upgradesOpen, bool upgradePointer, bool allowFire,
-            bool allowHandActions, bool rifleMode)
+            bool allowHandActions, bool rifleMode, bool zoomAvailable, VrButtonBindings controls)
         {
             if (upgradesOpen != previousUpgradesOpen || upgradePointer != previousUpgradePointer)
             {
@@ -770,9 +910,19 @@ internal static unsafe partial class Program
                     if (allowHandActions && !upgradesOpen && support.IsInteracting) pressed |= FreeLeftGrip;
                     continue;
                 }
-                if (binding == AimZoomButton && (!allowHandActions || upgradesOpen))
+                if (binding == AimZoomButton)
                 {
-                    buttonLatches[i] = default;
+                    var zoom = ReadButton(buttonActions[i], binding.Name);
+                    bool zoomAllowed = allowHandActions && !upgradesOpen && zoomAvailable;
+                    // A trigger held while pointing must be released before it can zoom.
+                    if (zoom.Active == 0 || (!zoomAllowed && zoom.Pressed != 0)) zoomNeedsRelease = true;
+                    else if (zoom.Pressed == 0) zoomNeedsRelease = false;
+                    if (!zoomAllowed || zoomNeedsRelease)
+                    {
+                        buttonLatches[i] = default;
+                        continue;
+                    }
+                    pressed |= buttonLatches[i].Update(binding, zoom.Active, zoom.Pressed, now);
                     continue;
                 }
                 if (!upgradesOpen && !allowFire && i == Buttons.Length - 1)
@@ -785,7 +935,7 @@ internal static unsafe partial class Program
                     if (upgradePointer || binding.UpgradesTap == 0) continue;
                     binding = binding with { Tap = binding.UpgradesTap, Hold = 0 };
                 }
-                var button = ReadButton(buttonActions[i], binding.Name);
+                var button = upgradesOpen ? ReadButton(buttonActions[i], binding.Name) : ReadOnFootButton(i, binding.Name, controls);
                 pressed |= buttonLatches[i].Update(binding, button.Active, button.Pressed, now);
             }
             if (pressed != previousButtons)
@@ -823,7 +973,7 @@ internal static unsafe partial class Program
         private bool sequenceStickCentered;
 
         private uint ReadSequenceButtons(CampaignPrompt prompt, Pose? head, GripState left, nint local,
-            long displayTime, PhysicalCrouch physicalCrouch, VrFitProfile fit, long now)
+            long displayTime, PhysicalCrouch physicalCrouch, VrFitProfile fit, ButtonState thumbRest, ButtonState sprintClick, long now)
         {
             if (prompt != sequencePrompt)
             {
@@ -854,8 +1004,8 @@ internal static unsafe partial class Program
             uint suitMask = SequenceSuitButtons(prompt);
             if (suitMask != 0)
             {
-                var click = ReadButton(buttonActions[SuitClickIndex], SuitButton.Name);
-                uint suit = ReadSuitButtons(click, false, false, head, local, displayTime, fit, now);
+                var input = ChooseSuitInput(thumbRest, sprintClick, moving: false);
+                uint suit = ReadSuitButtons(input, false, false, head, local, displayTime, fit, now, TouchSuitAvailable);
                 return suit & suitMask;
             }
 
@@ -876,12 +1026,14 @@ internal static unsafe partial class Program
                 bool leftHit = leftPunch.Update(head, LeftGrip, LeftSqueeze >= 0.88f, now);
                 bool rightHit = rightPunch.Update(head, RightGrip, RightSqueeze >= 0.88f, now);
                 if ((leftHit || rightHit) && now >= meleeUntil + 280) meleeUntil = now + 110;
-                return PollRightClick(true, prompt) | (now < meleeUntil ? Melee : 0);
+                var fireMode = (fit?.Controls ?? VrButtonBindings.Default).FireMode;
+                return PollFireModeClick(true, prompt, fireMode) | (now < meleeUntil ? Melee : 0);
             }
 
             var control = SequenceButtonControl(prompt);
             if (control.Index < 0) return 0;
-            var button = ReadButton(buttonActions[control.Index], control.Binding.Name);
+            var button = prompt == CampaignPrompt.LeaveGun ? ReadButton(buttonActions[control.Index], control.Binding.Name) :
+                ReadOnFootButton(control.Index, control.Binding.Name, fit?.Controls ?? VrButtonBindings.Default);
             return sequenceButton.Update(control.Binding, button.Active, button.Pressed, now);
         }
 
@@ -912,9 +1064,12 @@ internal static unsafe partial class Program
             bool menuOpen, bool upgradesOpen, bool upgradePointer, bool pausePointer, bool resumePause,
             RiflePosePublisher rifle, PhysicalCrouch physicalCrouch, RoomScaleMovement roomScale, bool weaponMenuOpen,
             bool measuringReach, Quaternion? bodyHeading, VrFitProfile fit, VehicleSeat vehicleSeat,
-            CampaignPrompt prompt = CampaignPrompt.None, bool sequencePose = false, bool trackModulesHands = false)
+            CampaignPrompt prompt = CampaignPrompt.None, bool sequencePose = false, bool trackModulesHands = false, bool visorActive = false)
         {
             RetainingSuitGrip = false;
+            WeaponMenuClose = false;
+            LeftSalute = false;
+            if (menuOpen || sequencePose || vehicleSeat != VehicleSeat.OnFoot || rifle == null) salute = default;
             RightFingers = LeftFingers = 0;
             if (!focused) { Deactivate(); return; }
             var active = new ActiveActionSet { Set = actionSet };
@@ -922,8 +1077,23 @@ internal static unsafe partial class Program
             int result = xrSyncActions(session, &sync);
             if (result == 8) { Deactivate(); return; } // XR_SESSION_NOT_FOCUSED.
             Check(result, "Sync movement actions", instance);
+            var controls = fit?.Controls ?? VrButtonBindings.Default;
+            if (controls != previousGameplayControls)
+            {
+                previousGameplayControls = controls;
+                Array.Clear(buttonLatches);
+                manualSprint = default;
+                pauseInput = default;
+                sequenceButton = default;
+                suitGesture = default;
+                clickArmed = clickHeld = false;
+            }
+            var thumbRest = suitThumbRestAction != 0 ? ReadButton(suitThumbRestAction, "suit thumb rest") : default;
+            var leftClick = ReadButton(buttonActions[SuitClickIndex], SuitButton.Name);
+            var sprintClick = controls.Sprint == VrButton.LeftStick ? leftClick : ReadPhysicalButton(controls.Sprint, "Sprint");
             if (sequencePose)
             {
+                grabRelease = default;
                 if (!holdingSequencePose) Deactivate();
                 holdingSequencePose = true;
                 RightAim = aimSpace != 0 ? ReadControllerPose(aimAction, aimSpace, local, displayTime, 15) : null;
@@ -936,7 +1106,9 @@ internal static unsafe partial class Program
                 if (fingerBindings && RightGrip.HasValue) RightFingers = ReadFingerInputs(0, poseTime);
                 if (fingerBindings && LeftGrip.HasValue) LeftFingers = ReadFingerInputs(1, poseTime);
                 RifleAim = ReadPalmAim(fit, poseTime);
-                uint promptedButtons = ReadSequenceButtons(prompt, head, left, local, displayTime, physicalCrouch, fit, poseTime);
+                TouchSuitAvailable = thumbRest.Active != 0;
+                uint promptedButtons = ReadSequenceButtons(prompt, head, left, local, displayTime, physicalCrouch,
+                    fit, thumbRest, sprintClick, poseTime);
                 if (promptedButtons != previousButtons)
                     Console.WriteLine($"Quest sequence input tick={poseTime} prompt={prompt} mask=0x{promptedButtons:X5}.");
                 previousButtons = promptedButtons;
@@ -948,6 +1120,7 @@ internal static unsafe partial class Program
                 Deactivate();
                 holdingSequencePose = false;
             }
+            TouchSuitAvailable = thumbRest.Active != 0;
 
             var move = ReadStick(moveAction, "left");
             var turn = ReadStick(turnAction, "right");
@@ -966,8 +1139,11 @@ internal static unsafe partial class Program
             bool pointerMenu = upgradePointer || pausePointer;
             bool readAim = pointerMenu || (rifleMode && !menuOpen);
             RightAim = readAim && aimSpace != 0 ? ReadControllerPose(aimAction, aimSpace, local, displayTime, 15) : null;
-            MenuTrigger = pointerMenu ? ReadButton(buttonActions[^1], Buttons[^1].Name) : default;
-            if (weaponMenuOpen || pausePointer)
+            LeftMenuAim = upgradePointer && leftAimSpace != 0
+                ? ReadControllerPose(leftAimAction, leftAimSpace, local, displayTime, 15) : null;
+            MenuTrigger = upgradePointer ? ReadButton(buttonActions[ZoomButtonIndex], AimZoomButton.Name) :
+                pointerMenu ? ReadButton(buttonActions[^1], Buttons[^1].Name) : default;
+            if (pausePointer && !upgradePointer)
             {
                 ButtonState confirm = ReadButton(buttonActions[0], NativeAccept.Name);
                 if (confirm.Active != 0)
@@ -977,7 +1153,10 @@ internal static unsafe partial class Program
             bool nativePause = menuOpen && !upgradesOpen && !pausePointer;
             PauseRoute pauseRoute = pausePointer ? PauseRoute.VrMenu : nativePause ? PauseRoute.NativeMenu :
                 !upgradesOpen && vehicleSeat == VehicleSeat.OnFoot ? PauseRoute.Gameplay : PauseRoute.Disabled;
-            var pause = pauseInput.Update(pauseRoute, ReadButton(buttonActions[PauseButtonIndex], Buttons[PauseButtonIndex].Name), now);
+            ButtonState pauseButton = pauseRoute == PauseRoute.Gameplay
+                ? controls.Pause == VrButton.Unbound ? ReadButton(recoveryMenuAction, "Open pause menu") : ReadPhysicalButton(controls.Pause, "Pause")
+                : ReadButton(buttonActions[PauseButtonIndex], Buttons[PauseButtonIndex].Name);
+            var pause = pauseInput.Update(pauseRoute, pauseButton, now);
             if (!nativePause)
             {
                 nativeAccept = default;
@@ -985,6 +1164,7 @@ internal static unsafe partial class Program
             }
             if (pausePointer || nativePause)
             {
+                grabRelease = default;
                 Array.Clear(buttonLatches);
                 RifleAim = null;
                 RightGrip = measuringReach && gripSpace != 0 ? ReadControllerPose(gripAction, gripSpace, local, displayTime, 15) : null;
@@ -998,6 +1178,7 @@ internal static unsafe partial class Program
                 meleeUntil = 0;
                 autoSprint = default;
                 loweredWeaponSprint = default;
+                manualSprint = default;
                 snapSteering = default;
                 aimSample=0;
                 previousFire=false;
@@ -1025,6 +1206,7 @@ internal static unsafe partial class Program
             nativeCancelHeld = false;
             if (vehicleSeat != VehicleSeat.OnFoot)
             {
+                grabRelease = default;
                 // Arms, gestures, and walking use the player context only.
                 RifleAim = RightGrip = LeftGrip = null;
                 RightSqueeze = LeftSqueeze = 0;
@@ -1033,6 +1215,7 @@ internal static unsafe partial class Program
                 meleeUntil = 0;
                 autoSprint = default;
                 loweredWeaponSprint = default;
+                manualSprint = default;
                 support = default;
                 suitGesture = default;
                 legacySuit = default;
@@ -1070,19 +1253,25 @@ internal static unsafe partial class Program
                 legacySuit = default;
                 previousWeaponMenuOpen = weaponMenuOpen;
             }
+            bool moveNeutral = move.X * move.X + move.Y * move.Y <= DeadZoneSquared;
+            bool useThumbRest = TouchSuitAvailable && !upgradesOpen && !weaponMenuOpen;
             var suit = weaponMenuOpen
                 ? ReadButton(rightStickClickAction, RightStickClick.Name)
-                : ReadButton(buttonActions[SuitClickIndex], SuitButton.Name);
-            uint suitButtons = ReadSuitButtons(suit, menuOpen, upgradesOpen, head, local, displayTime, fit, now);
-            bool selectingSuit = (suitGesture.Held || suitGesture.Confirmed) && !menuOpen;
+                : upgradesOpen ? leftClick : ChooseSuitInput(thumbRest, sprintClick, !moveNeutral && !suitGesture.Held);
+            WeaponMenuClose = weaponMenuCloseLatch.TryPress(weaponMenuOpen && suit.Active != 0, suit.Pressed != 0);
+            uint suitButtons = weaponMenuOpen ? 0 : ReadSuitButtons(suit, menuOpen, upgradesOpen, head, local, displayTime, fit, now, useThumbRest);
+            bool holdingSuit = suitGesture.Held && (!useThumbRest || suitGesture.PanelRotation.HasValue);
+            bool confirmationBlocksInput = suitGesture.ConfirmationBlocksInput(now);
+            bool selectingSuit = (holdingSuit || confirmationBlocksInput) && !menuOpen;
             bool suitUpgrades = upgradesOpen && !weaponMenuOpen;
             if (!suitUpgrades) modulesCloseUntil = 0;
             if (suitUpgrades && now < modulesCloseUntil) suitButtons |= 0x0020u;
-            bool preserveSupport = selectingSuit || suitUpgrades;
-            bool readGrips = rifleMode && (!menuOpen || weaponMenuOpen || trackModulesHands) &&
-                (!suitGesture.Held || support.IsSupporting);
+            bool preserveSupport = selectingSuit || suitUpgrades || (!menuOpen && useThumbRest && suitGesture.Held);
+            bool readGrips = rifleMode && (!menuOpen || weaponMenuOpen || suitUpgrades);
             RightGrip = readGrips && gripSpace != 0 ? ReadControllerPose(gripAction, gripSpace, local, displayTime, 15) : null;
             LeftGrip = readGrips && supportSpace != 0 ? ReadControllerPose(supportAction, supportSpace, local, displayTime, 15) : null;
+            uint heldGrab = rifleMode ? rifle.ReadHeldGrab(now) : 0;
+            uint grabThrow = 0;
             if (rifleMode)
             {
                 RightSqueeze = ReadGrip(buttonActions[RightGripButtonIndex], "right").Value;
@@ -1109,10 +1298,17 @@ internal static unsafe partial class Program
                     (!menuOpen || (suitUpgrades && wasSupporting)) &&
                     RightGrip.HasValue && head.HasValue ? rifle.ReadSupport(now) : null;
                 bool handActionsAvailable = !menuOpen && !selectingSuit;
-                RifleAim = support.Update(squeeze, palmAim, LeftGrip, foregrip, preserveSupport, now,
-                    canInteract: handActionsAvailable && HasGripInteraction(prompt));
-                leftGesture.Update(squeeze, head, LeftGrip, readGrips && handActionsAvailable,
+                if (weaponMenuOpen) support = default;
+                RifleAim = support.Update(squeeze, palmAim, LeftGrip, heldGrab == 0 && !weaponMenuOpen ? foregrip : null, preserveSupport, now,
+                    canInteract: heldGrab == 0 && handActionsAvailable && HasGripInteraction(prompt));
+                grabThrow = grabRelease.Update(heldGrab, left.Active != 0 && handActionsAvailable && LeftGrip.HasValue,
+                    leftSqueezeHeld, support.IsInteracting && prompt == CampaignPrompt.Grab, now);
+                leftGesture.Update(squeeze, head, LeftGrip, heldGrab == 0 && readGrips && handActionsAvailable,
                     support.IsSupporting || support.IsInteracting, now, rifle.ReadGrenadesAvailable(now), bodyHeading, fit);
+                LeftSalute = salute.Update(head, LeftGrip,
+                    readGrips && left.Active != 0 && handActionsAvailable && !suitGesture.Held && !visorActive &&
+                    heldGrab == 0 && !support.IsSupporting && !support.IsInteracting && !leftGesture.ConsumesGrip &&
+                    !HasGripInteraction(prompt), LeftSqueeze, LeftFingers, now);
                 RetainingSuitGrip = preserveSupport && support.IsSupporting;
                 if (!support.IsSupporting)
                 {
@@ -1126,9 +1322,10 @@ internal static unsafe partial class Program
                     cachedSupportAt = now;
                 }
                 bool padlock = prompt == CampaignPrompt.Padlock;
-                bool leftHit = leftPunch.Update(head, LeftGrip, readGrips && handActionsAvailable && !support.ConsumesGrip && !support.IsInteracting &&
+                bool leftHit = leftPunch.Update(head, LeftGrip, heldGrab == 0 && readGrips && handActionsAvailable && !LeftSalute &&
+                    !support.ConsumesGrip && !support.IsInteracting &&
                     (!leftGesture.ConsumesGrip || padlock) && LeftSqueeze >= 0.88f, now);
-                bool rightHit = rightPunch.Update(head, RightGrip, readGrips && !menuOpen && !selectingSuit && (padlock || rifle.ReadUnarmed(now)) &&
+                bool rightHit = rightPunch.Update(head, RightGrip, heldGrab == 0 && readGrips && !menuOpen && !selectingSuit && (padlock || rifle.ReadUnarmed(now)) &&
                     RightSqueeze >= 0.88f, now);
                 if ((leftHit || rightHit) && now >= meleeUntil + 280)
                 {
@@ -1145,10 +1342,9 @@ internal static unsafe partial class Program
                 }
             }
 
-            bool moveNeutral = move.X * move.X + move.Y * move.Y <= DeadZoneSquared;
             bool turnNeutral = turn.X * turn.X <= DeadZoneSquared;
             armed = move.Active != 0 && (armed || moveNeutral);
-            turnArmed = !suitGesture.Held && turn.Active != 0 &&
+            turnArmed = !holdingSuit && turn.Active != 0 &&
                 (turnArmed || turn.X * turn.X + turn.Y * turn.Y <= DeadZoneSquared);
             if (armed && !reported)
             {
@@ -1160,14 +1356,16 @@ internal static unsafe partial class Program
                 turnReported = true;
                 Console.WriteLine("Quest right thumbstick active and centered.");
             }
-            bool moving = armed && !moveNeutral && !suitGesture.Panel.HasValue;
+            bool selectorBlocksMovement = suitGesture.PanelRotation.HasValue &&
+                (!suitGesture.Confirmed || confirmationBlocksInput);
+            bool moving = armed && !moveNeutral && !selectorBlocksMovement;
             if (moving != displaced)
             {
                 displaced = moving;
                 Console.WriteLine($"Quest move tick={Environment.TickCount64} ({(moving ? move.X : 0):F2}, {(moving ? move.Y : 0):F2}).");
             }
             bool snapMode=fit?.TurnMode==1;
-            float snapYaw=snapSteering.Update(snapMode && !menuOpen && !suitGesture.Held,turnArmed,turn.X,
+            float snapYaw=snapSteering.Update(snapMode && !menuOpen && !holdingSuit,turnArmed,turn.X,
                 roomScale?.NativeYaw??float.NaN,fit?.SnapTurnAngle??30,now);
             bool rotating = snapMode ? snapYaw!=0 : turnArmed && !turnNeutral &&
                 fit?.StickTurning!=false && fit?.TurnMode!=2;
@@ -1185,16 +1383,15 @@ internal static unsafe partial class Program
             }
             var relative = moving && heading.HasValue
                 ? OrientMovement(new Vector2(move.X, move.Y), heading.Value) : Vector2.Zero;
-            var room = roomScale?.Request(head, armed && turnArmed && !suitGesture.Held &&
+            var room = roomScale?.Request(head, armed && turnArmed && !holdingSuit &&
                 MathF.Abs(turn.Y) < StanceThreshold, moving, rotating, now) ?? default;
             if (!moving) relative = room.Walk;
-            bool allowFire = !rifleMode || (head.HasValue && RightAim.HasValue && !suitGesture.Held);
+            bool allowFire = heldGrab == 0 && (!rifleMode || (head.HasValue && RightAim.HasValue && !holdingSuit));
             bool allowHandActions = !menuOpen && !selectingSuit;
-            if (weaponMenuOpen && suitButtons == 0x0020) suitButtons = WeaponMenu;
             uint stance = turnArmed && !upgradesOpen ? Stance(turn.Y) : 0;
-            if (!menuOpen && !suitGesture.Held && physicalCrouch != null)
+            if (!menuOpen && !holdingSuit && physicalCrouch != null)
                 stance = physicalCrouch.Apply(stance, now);
-            uint gestures = !menuOpen && !suitGesture.Held ? leftGesture.Buttons(now) | (now < meleeUntil ? Melee : 0) : 0;
+            uint gestures = !menuOpen && !holdingSuit ? leftGesture.Buttons(now) | (now < meleeUntil ? Melee : 0) : 0;
             bool sprintAllowed = moving && heading.HasValue && allowHandActions && !upgradesOpen &&
                 (stance & Crouch) == 0 && physicalCrouch?.CanSprint != false;
             int sprintDelay = fit?.AutoSprintDelayMs ?? VrFitProfile.DefaultSprintDelayMs;
@@ -1202,10 +1399,11 @@ internal static unsafe partial class Program
             bool runningWithWeapon = loweredWeaponSprint.Update(sprintAllowed && armedSprint && sprintDelay > 0,
                 support.IsSupporting, RifleAim, new Vector2(move.X, move.Y));
             bool runningUnarmed = autoSprint.Update(sprintAllowed && !armedSprint, move.X, move.Y, now, sprintDelay);
-            uint sprint = runningWithWeapon || runningUnarmed ? Sprint : 0;
-            uint click = PollRightClick(allowHandActions && !weaponMenuOpen && !upgradesOpen, prompt);
-            uint buttons = ReadButtons(suitButtons | stance | gestures | sprint | click | pause.Button,
-                now, upgradesOpen, upgradePointer, allowFire, allowHandActions, rifleMode);
+            bool runningManually = manualSprint.Update(sprintAllowed && !weaponMenuOpen, sprintClick);
+            uint sprint = runningWithWeapon || runningUnarmed || runningManually ? Sprint : 0;
+            uint click = PollFireModeClick(allowHandActions && !weaponMenuOpen && !upgradesOpen, prompt, controls.FireMode);
+            uint buttons = ReadButtons(suitButtons | stance | gestures | sprint | click | pause.Button | grabThrow,
+                now, upgradesOpen, upgradePointer, allowFire, allowHandActions, rifleMode, visorActive || support.IsSupporting, controls);
             bool fire=(buttons&0x10000)!=0 && !menuOpen;
             if(fire && !previousFire) Vibrate(rightHaptic,fit?.Haptics??0);
             previousFire=fire;
@@ -1216,18 +1414,24 @@ internal static unsafe partial class Program
         }
 
         private uint ReadSuitButtons(ButtonState suit, bool menuOpen, bool upgradesOpen,
-            Pose? head, nint local, long displayTime, VrFitProfile fit, long now)
+            Pose? head, nint local, long displayTime, VrFitProfile fit, long now, bool fromThumbRest)
         {
             if (supportSpace == 0) return legacySuit.Update(SuitButton, suit.Active, suit.Pressed, now);
+            if (suitFromThumbRest != fromThumbRest)
+            {
+                suitGesture = default;
+                suitFromThumbRest = fromThumbRest;
+            }
 
-            bool wasOpen = suitGesture.Panel.HasValue;
+            bool wasOpen = suitGesture.PanelRotation.HasValue;
             var oldChoice = suitGesture.Choice;
             bool suitRight = fit?.SuitUsesRightHand == true;
             var hand = suit.Active != 0 && (suit.Pressed != 0 || suitGesture.Held)
                 ? ReadControllerPose(suitRight ? gripAction : supportAction, suitRight ? gripSpace : supportSpace, local, displayTime, 0xA) : null;
             Vector3? handPosition = hand is Pose grip ? new Vector3(grip.X, grip.Y, grip.Z) : null;
-            uint buttons = suitGesture.Update(suit.Active != 0, suit.Pressed != 0, now, handPosition, head, menuOpen, upgradesOpen);
-            if (suitGesture.Panel.HasValue)
+            uint buttons = suitGesture.Update(suit.Active != 0, suit.Pressed != 0, now, handPosition, head, menuOpen,
+                upgradesOpen, allowArmorTap: !fromThumbRest);
+            if (suitGesture.PanelRotation.HasValue)
             {
                 if (!wasOpen) Console.WriteLine($"Quest suit selector opened ({(suitRight ? "right" : "left")} hand).");
                 if (oldChoice != suitGesture.Choice) Console.WriteLine($"Quest suit highlight: {suitGesture.Choice}.");
@@ -1246,14 +1450,14 @@ internal static unsafe partial class Program
             q=Quaternion.Normalize(q);
             return true;
         }
-        private uint PollRightClick(bool allowed, CampaignPrompt prompt)
+        private uint PollFireModeClick(bool allowed, CampaignPrompt prompt, VrButton physicalButton)
         {
             if (!allowed)
             {
                 clickArmed = clickHeld = false;
                 return 0;
             }
-            var button = ReadButton(rightStickClickAction, RightStickClick.Name);
+            var button = ReadPhysicalButton(physicalButton, "Fire mode / contextual melee");
             if (button.Active == 0)
             {
                 clickArmed = clickHeld = false;
@@ -1270,8 +1474,8 @@ internal static unsafe partial class Program
             {
                 clickHeld = true;
                 clickRoute = RightClickAction(prompt);
-                Console.WriteLine(clickRoute == Melee ? "Quest right-stick click sent contextual melee." :
-                    "Quest right-stick click requested the next fire mode.");
+                Console.WriteLine(clickRoute == Melee ? "Quest button sent contextual melee." :
+                    "Quest button requested the next fire mode.");
             }
             return clickRoute;
         }
@@ -1319,16 +1523,21 @@ internal static unsafe partial class Program
             previousButtons = 0;
             autoSprint = default;
             loweredWeaponSprint = default;
+            manualSprint = default;
+            TouchSuitAvailable = false;
             vehicleSticks = default;
             turretAim = default;
             turretLeftHeld = turretRightHeld = false;
             Array.Clear(vehicleLatches);
             vehicleHornLatch = default;
             previousUpgradesOpen = previousUpgradePointer = previousWeaponMenuOpen = false;
+            weaponMenuCloseLatch = default;
             RightAim = RifleAim = RightGrip = LeftGrip = null;
             support = default;
             leftSqueezeHeld = false;
             leftGesture = default;
+            LeftSalute = false;
+            salute = default;
             meleeUntil = 0;
             leftPunch = rightPunch = default;
             RightSqueeze = LeftSqueeze = 0;
@@ -1336,12 +1545,15 @@ internal static unsafe partial class Program
             Array.Clear(indexFilter);
             Array.Clear(thumbFilter);
             MenuTrigger = default;
+            LeftMenuAim = null;
+            zoomNeedsRelease = true;
             NativeMenuBack = nativeMoveArmed = nativeCancelHeld = false;
             nativeAccept = nativeCancel = default;
             pauseInput = default;
             suitGesture = default;
             legacySuit = default;
             Array.Clear(buttonLatches);
+            grabRelease = default;
             publisher.Write(0, 0, 0, 0, false);
         }
 
@@ -1350,6 +1562,7 @@ internal static unsafe partial class Program
             publisher.Dispose();
             if (supportSpace != 0) xrDestroySpace(supportSpace);
             if (aimSpace != 0) xrDestroySpace(aimSpace);
+            if (leftAimSpace != 0) xrDestroySpace(leftAimSpace);
             if (gripSpace != 0) xrDestroySpace(gripSpace);
             xrDestroyActionSet(actionSet);
         }

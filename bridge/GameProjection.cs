@@ -37,6 +37,12 @@ internal static unsafe partial class Program
         private SceneSharpening sharpening;
         private readonly string stereoCaptureDirectory = StereoPairCapture.ReadOption();
         private StereoPairCapture stereoCapture;
+        private readonly bool grabCapture = Environment.GetCommandLineArgs().Contains(StereoPairCapture.GrabOption);
+        private long grabCaptureUntil;
+        public void ObserveGrabForCapture(uint held, long now)
+        {
+            if (grabCapture && held != 0) grabCaptureUntil = now + 600;
+        }
         private readonly Dictionary<long, (EyeView Left, EyeView Right, long DisplayTime)> recent = new();
         private readonly Queue<long> order = new();
         private (EyeView Left, EyeView Right) presented;
@@ -86,6 +92,9 @@ internal static unsafe partial class Program
         public long LastFreshDisplayTime { get; private set; }
         public long LastFreshSerial { get; private set; }
         public StereoForearmPose? PresentedForearm { get; private set; }
+        public RenderedMenuHand? PresentedMenuHand { get; private set; }
+        private WeaponMenuSceneDepth menuDepth;
+        public WeaponMenuSceneDepth PresentedMenuDepth => menuDepth?.Eyes.HasValue == true ? menuDepth : null;
         public EyeView PresentedLeftView => presented.Left;
         public Vector2 MovementHeading => bridge.MovementHeading;
         public Quaternion? BodyHeading => bridge.BodyHeading;
@@ -192,7 +201,8 @@ internal static unsafe partial class Program
                         bool bursts = Environment.GetCommandLineArgs().Contains(StereoPairCapture.BurstOption);
                         bool compact = Environment.GetCommandLineArgs().Contains(StereoPairCapture.CompactOption);
                         stereoCapture = new StereoPairCapture(device, context, source.Width, source.Height, source.Format,
-                            stereoCaptureDirectory, bursts, sampleStep: compact ? 2 : 1, compact: compact);
+                            stereoCaptureDirectory, bursts, sampleStep: grabCapture ? 3 : compact ? 2 : 1,
+                            compact: compact, grabCapture: grabCapture);
                     }
                     catch (Exception error) when (error is COMException or IOException or UnauthorizedAccessException)
                     {
@@ -236,6 +246,7 @@ internal static unsafe partial class Program
                         {
                             if (UpdateWeaponLens(default))
                             {
+                                menuDepth?.Clear();
                                 ImmersiveScopeFrame = true;
                                 immersiveApertureTangent = HalfViewScopeTangent(pair.Left, pair.Right);
                                 FlatImage = false;
@@ -261,6 +272,16 @@ internal static unsafe partial class Program
                             flatCanvasWidth = source.FlatCanvasWidth;
                             presented = pair;
                             PresentedForearm = source.Forearm;
+                            Pose sceneEye = pair.Left.Pose;
+                            PresentedMenuHand = source.MenuHand?.InTrackingSpace(
+                                new Vector3(sceneEye.X, sceneEye.Y, sceneEye.Z),
+                                new Quaternion(sceneEye.Qx, sceneEye.Qy, sceneEye.Qz, sceneEye.Qw));
+                            if (source.MenuDepth.HasValue)
+                            {
+                                menuDepth ??= new WeaponMenuSceneDepth(device, context);
+                                menuDepth.Copy(source);
+                            }
+                            else menuDepth?.Clear();
                             LastFreshPoseKey = source.EyeKey;
                             LastFreshDisplayTime = sample.DisplayTime;
                             LastFreshSerial = source.LastSerial;
@@ -514,7 +535,8 @@ internal static unsafe partial class Program
                 else source.CopyAcquired(context, image);
                 if (immersive)
                 {
-                    stereoCapture?.Queue(image, source.LastSerial, source.EyeKey);
+                    if (!grabCapture || (stereoCapture != null && Environment.TickCount64 <= grabCaptureUntil))
+                        stereoCapture?.Queue(image, source.LastSerial, source.EyeKey);
                     lab?.Tap(device, context, source, image, CreateProjectionView(0, pair.Left).Image,
                         CreateProjectionView(1, pair.Right).Image);
                 }
@@ -554,6 +576,8 @@ internal static unsafe partial class Program
 
         private void ReleaseImages()
         {
+            menuDepth?.Dispose();
+            menuDepth = null;
             scopeLens?.Dispose();
             scopeLens = null;
             scopeLensUnavailable = false;

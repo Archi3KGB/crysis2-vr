@@ -1,4 +1,4 @@
-name: VR preview feedback
+name: Crysis 2 VR feedback
 description: Report a working setup, installation problem, or gameplay issue.
 body:
   - type: dropdown
@@ -15,7 +15,7 @@ body:
     id: release
     attributes:
       label: Mod release
-      placeholder: v0.2.0-preview.1
+      placeholder: v0.2.1
     validations:
       required: true
   - type: input

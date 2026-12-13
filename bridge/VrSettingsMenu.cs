@@ -10,8 +10,9 @@ internal static unsafe partial class Program
     {
         public enum Command { None, Back, Recenter, Calibrate, Save, Restore }
         private enum Section { Fit, Movement, Comfort, Aim, Hud, Performance, Controls, Guide }
+        private enum Confirmation { None, Restore, ReplaceBinding, LeaveUnbound }
         private sealed record Row(string En, string Ru, Func<VrFitProfile, bool, string> Text,
-            Func<VrFitProfile, int, VrFitProfile> Change = null, Command Command = Command.None);
+            Func<VrFitProfile, int, VrFitProfile> Change = null, Command Command = Command.None, VrControl? Binding = null);
         private static readonly (string En, string Ru)[] Titles =
         {
             ("Fit & Calibration", "Рост и калибровка"), ("Movement", "Передвижение"), ("View Comfort", "Комфорт"),
@@ -73,8 +74,6 @@ internal static unsafe partial class Program
                 new("Weapon yaw trim", "Поворот оружия", (p,r) => Degrees(p.WeaponYawTrim), (p,d) => p with { WeaponYawTrim = Math.Clamp(p.WeaponYawTrim + d,-20,20) }),
                 new("Suit selection hand", "Рука выбора режима", (p,r) => p.SuitUsesRightHand ? r ? "Правая" : "Right" : r ? "Левая" : "Left",
                     (p,d) => p with { SuitUsesRightHand = d > 0 }),
-                new("Movement stick", "Стик движения", (p,r) => p.RightStickMovement ? r ? "Правый" : "Right" : r ? "Левый" : "Left",
-                    (p,d) => p with { RightStickMovement=d>0 }),
                 new("Weapon aim smoothing", "Сглаживание прицела", (p,r) => p.ControllerSmoothing==0 ? Flag(false,r) :
                     p.ControllerSmoothing==1 ? r ? "Слабое" : "Low" : r ? "Среднее" : "Medium",
                     (p,d) => p with { ControllerSmoothing=Math.Clamp(p.ControllerSmoothing+d,0,2) }),
@@ -87,6 +86,8 @@ internal static unsafe partial class Program
                 new("Wrist HUD opacity", "Яркость интерфейса", (p,r) => $"{p.WristHudOpacity}%", (p,d) => p with { WristHudOpacity = Math.Clamp(p.WristHudOpacity + 5*d,55,100) }),
                 new("Menu scale", "Размер меню", (p,r) => $"{p.MenuScale}%", (p,d) => p with { MenuScale = Math.Clamp(p.MenuScale + 5*d,80,130) }),
                 new("Menu distance", "Расстояние до меню", (p,r) => $"{p.MenuDistanceCm} {(r ? "см" : "cm")}", (p,d) => p with { MenuDistanceCm = Math.Clamp(p.MenuDistanceCm + 5*d,90,200) }),
+                new("Suit selector height", "Высота меню костюма", (p,r) => $"+{p.SuitSelectorRaiseCm} {(r ? "см" : "cm")}",
+                    (p,d) => p with { SuitSelectorRaiseCm = Math.Clamp(p.SuitSelectorRaiseCm + 2*d, 0, VrFitProfile.MaxSuitSelectorRaiseCm) }),
                 new("Interaction prompts", "Подсказки действий", (p,r) => Flag(p.InteractionPrompts,r), (p,d) => p with { InteractionPrompts = d > 0 })
             },
             new Row[]
@@ -102,15 +103,17 @@ internal static unsafe partial class Program
             },
             new Row[]
             {
-                new("Move / Turn", "Ходьба / поворот", (p,r) => p.RightStickMovement ? r ? "Правый / левый стик" : "Right / left stick" :
-                    r ? "Левый / правый стик" : "Left / right stick"),
-                new("Fire", "Огонь", (p,r) => r ? "Правый курок" : "Right trigger"),
-                new("Aim / Visor zoom", "Прицел / зум визора", (p,r) => r ? "Левый курок" : "Left trigger"),
+                new("Move / Turn", "Ходьба / поворот", (p,r) => p.RightStickMovement ? r ? "Правый / левый" : "Right / left" :
+                    r ? "Левый / правый" : "Left / right", (p,d) => p with { RightStickMovement = d > 0 }),
+                new("Fire / Aim or visor zoom", "Огонь / прицел или зум", (p,r) => r ? "Правый / левый курок" : "Right / left trigger"),
                 new("Foregrip / Pick up / Swap / Use", "Цевьё / подбор / смена / действие", (p,r) => r ? "Левый хват" : "Left grip"),
-                new("Reload / Weapon Setup", "Перезарядка / оружие", (p,r) => r ? "A / удерж. A" : "Tap A / hold A"),
-                new("Suit selector", "Режим костюма", (p,r) => r ? "Удерж. левый стик" : "Hold left stick click"),
-                new("Tactical visor / Pause", "Визор / пауза", (p,r) => "X / Y"),
-                new("Cycle weapons / explosives", "Оружие / взрывчатка", (p,r) => r ? "B / удерж. B" : "Tap B / hold B")
+                new("Suit selector", "Режим костюма", (p,r) => r ? "Сенсор слева" : "Left thumb rest"),
+                new("Reload / Weapon Setup", "Перезарядка / оружие", null, Binding: VrControl.Reload),
+                new("Cycle weapons / explosives", "Оружие / взрывчатка", null, Binding: VrControl.Cycle),
+                new("Tactical visor", "Визор", null, Binding: VrControl.Visor),
+                new("Pause", "Пауза", null, Binding: VrControl.Pause),
+                new("Sprint while moving", "Бег на ходу", null, Binding: VrControl.Sprint),
+                new("Fire mode / Contextual melee", "Режим огня / контекстный удар", null, Binding: VrControl.FireMode)
             }
         };
         private static readonly Rectangle BackBox = new(282, 648, 130, 47);
@@ -119,21 +122,25 @@ internal static unsafe partial class Program
         private static readonly Rectangle ConfirmBox = new(669, 420, 201, 51);
         private Section section;
         private int guidePage;
-        private bool restoring;
+        private Confirmation confirmation;
+        private Row selectedBinding;
+        private VrButton pendingButton;
         public int Revision { get; private set; }
-        public bool Restoring => restoring;
+        public bool ModalOpen => confirmation != Confirmation.None;
         public string SectionName => section.ToString().ToLowerInvariant();
         public void Reset()
         {
             section = Section.Fit;
             guidePage = 0;
-            restoring = false;
+            confirmation = Confirmation.None;
+            selectedBinding = null;
             ++Revision;
         }
 
         private static Rectangle Tab(int i) => new(26, 102 + i * 66, 228, 55);
         private Rectangle RowAt(int i)
         {
+            if (section == Section.Controls) return new(282, 145 + i * 44, 824, 40);
             if (section == Section.Performance)
             {
                 if (i is >= 4 and <= 6) return new(295 + (i - 4) * 250, 378, 237, 51);
@@ -143,12 +150,20 @@ internal static unsafe partial class Program
         }
         private static Rectangle Minus(Rectangle r) => new(r.Right - 300, r.Y + 4, 48, r.Height - 8);
         private static Rectangle Plus(Rectangle r) => new(r.Right - 53, r.Y + 4, 48, r.Height - 8);
+        private static Rectangle BindingChoice(int i) => i == VrButtonBindings.Choices.Length - 1
+            ? new(540, 465, 310, 51) : new(306 + i % 2 * 402, 208 + i / 2 * 76, 378, 51);
         public int Hit(Vector2? point)
         {
             if (point is not Vector2 xy) return 0;
             int x = (int)(xy.X * VrMenuSurface.Width), y = (int)(xy.Y * VrMenuSurface.Height);
-            if (restoring) return CancelBox.Contains(x,y) ? 1 : ConfirmBox.Contains(x,y) ? 3 : 0;
+            if (ModalOpen) return CancelBox.Contains(x,y) ? 1 : ConfirmBox.Contains(x,y) ? 3 : 0;
             if (BackBox.Contains(x,y)) return 1;
+            if (selectedBinding != null)
+            {
+                for (int i = 0; i < VrButtonBindings.Choices.Length; i++)
+                    if (BindingChoice(i).Contains(x,y)) return 200 + i;
+                return 0;
+            }
             if (section != Section.Guide && RestoreBox.Contains(x,y)) return 2;
             for (int i = 0; i < Titles.Length; ++i)
                 if (Tab(i).Contains(x,y)) return 10 + i;
@@ -159,6 +174,7 @@ internal static unsafe partial class Program
                 var row = rows[i];
                 var box = RowAt(i);
                 if (!box.Contains(x,y)) continue;
+                if (row.Binding.HasValue) return 100 + 2*i + 1;
                 if (row.Text == null) return 100 + 2*i + 1;
                 if (row.Change == null) return 0;
                 if (Minus(box).Contains(x,y)) return 100 + 2*i;
@@ -167,26 +183,51 @@ internal static unsafe partial class Program
             return 0;
         }
 
-        public Command Back()
+        public Command Back(VrFitProfile profile)
         {
-            if (!restoring) return Command.Back;
-            restoring = false;
+            if (ModalOpen) confirmation = Confirmation.None;
+            else if (selectedBinding != null) selectedBinding = null;
+            else if (VrButtonBindings.Actions.Any(action => profile.Controls.For(action) == VrButton.Unbound))
+                confirmation = Confirmation.LeaveUnbound;
+            else return Command.Back;
             ++Revision;
             return Command.None;
         }
 
         public Command Select(int hit, ref VrFitProfile profile)
         {
-            if (hit == 1) return Back();
-            if (restoring)
+            if (hit == 1) return Back(profile);
+            if (ModalOpen)
             {
                 if (hit != 3) return Command.None;
-                restoring = false;
+                var accepted = confirmation;
+                confirmation = Confirmation.None;
                 ++Revision;
+                if (accepted == Confirmation.LeaveUnbound) return Command.Back;
+                if (accepted == Confirmation.ReplaceBinding) return ApplyBinding(pendingButton, ref profile);
+                if (section == Section.Controls)
+                {
+                    profile = profile with { ButtonBindings = null, RightStickMovement = false };
+                    return Command.Save;
+                }
                 profile = new();
                 return Command.Restore;
             }
-            if (hit == 2) { restoring = true; ++Revision; return Command.None; }
+            if (selectedBinding != null)
+            {
+                int option = hit - 200;
+                if (option < 0 || option >= VrButtonBindings.Choices.Length) return Command.None;
+                var button = VrButtonBindings.Choices[option];
+                if (profile.Controls.BindingFor(button) is VrControl owner && owner != selectedBinding.Binding)
+                {
+                    pendingButton = button;
+                    confirmation = Confirmation.ReplaceBinding;
+                    ++Revision;
+                    return Command.None;
+                }
+                return ApplyBinding(button, ref profile);
+            }
+            if (hit == 2) { confirmation = Confirmation.Restore; ++Revision; return Command.None; }
             if (hit >= 10 && hit < 10 + Titles.Length)
             {
                 section = (Section)(hit - 10);
@@ -202,10 +243,27 @@ internal static unsafe partial class Program
             int index = (hit - 100) / 2;
             if (hit < 100 || index >= Sections[(int)section].Length) return Command.None;
             var row = Sections[(int)section][index];
+            if (row.Binding.HasValue)
+            {
+                selectedBinding = row;
+                ++Revision;
+                return Command.None;
+            }
             if (row.Change == null) return row.Command;
             VrFitProfile updated = row.Change(profile, (hit & 1) == 0 ? -1 : 1);
             if (updated == profile) return Command.None;
             profile = updated;
+            return Command.Save;
+        }
+
+        private Command ApplyBinding(VrButton button, ref VrFitProfile profile)
+        {
+            var original = profile.Controls;
+            var updated = original.Assign(selectedBinding.Binding.Value, button);
+            selectedBinding = null;
+            ++Revision;
+            if (updated == original) return Command.None;
+            profile = profile with { ButtonBindings = updated == VrButtonBindings.Default ? null : updated };
             return Command.Save;
         }
 
@@ -225,6 +283,25 @@ internal static unsafe partial class Program
             {
                 VrPlayGuide.Draw(surface, guidePage, profile, hover, language);
                 surface.Button(BackBox, VrText(language, "Back", "Назад"), hover == 1, center: true);
+                DrawConfirmation(surface, profile, hover, language);
+                return surface.Take();
+            }
+
+            if (selectedBinding != null)
+            {
+                surface.Text(ru ? selectedBinding.Ru : selectedBinding.En, new(300, 86, 798, 51), title: true);
+                surface.Text(VrText(language, "Choose a controller button", "Выберите кнопку контроллера"),
+                    new(306, 152, 768, 42), muted: true);
+                for (int i = 0; i < VrButtonBindings.Choices.Length; i++)
+                {
+                    var option = VrButtonBindings.Choices[i];
+                    string label = option == VrButton.Unbound ? VrText(language, "Clear binding", "Убрать назначение") :
+                        VrButtonBindings.Name(option, ru);
+                    surface.Button(BindingChoice(i), label, hover == 200 + i, center: true,
+                        active: profile.Controls.For(selectedBinding.Binding.Value) == option);
+                }
+                surface.Button(BackBox, VrText(language, "Cancel", "Отмена"), hover == 1, center: true);
+                DrawConfirmation(surface, profile, hover, language);
                 return surface.Take();
             }
 
@@ -237,6 +314,14 @@ internal static unsafe partial class Program
                 var box = RowAt(i);
                 int choice = 100 + 2 * i;
                 string label = ru ? row.Ru : row.En;
+                if (row.Binding is VrControl binding)
+                {
+                    surface.Setting(box);
+                    surface.Text(label, new(box.X + 13, box.Y, box.Width - 312, box.Height));
+                    surface.Button(new(box.Right - 251, box.Y + 1, 246, box.Height - 2),
+                        VrButtonBindings.Name(profile.Controls.For(binding), ru), hover == choice + 1, center: true);
+                    continue;
+                }
                 if (row.Text == null)
                 {
                     int preset = i switch { 4 => 80, 5 => 100, 6 => 115, _ => 0 };
@@ -263,15 +348,52 @@ internal static unsafe partial class Program
             }
             surface.Footer(status.Length > 0 ? status : section == Section.Performance
                 ? VrText(language, "Render scale and depth of field take effect after restart.",
-                    "Масштаб и глубина резкости — после перезапуска.") : "");
+                    "Масштаб и глубина резкости — после перезапуска.") : section == Section.Controls
+                ? VrText(language, "Select a binding to edit it. Menu and vehicle buttons stay fixed.",
+                    "Выберите назначение. Кнопки меню и транспорта постоянны.") : "");
             surface.Button(BackBox, VrText(language, "Back", "Назад"), hover == 1, center: true);
-            surface.Button(RestoreBox, VrText(language, "Restore Defaults", "Сброс настроек"), hover == 2, center: true);
-            if (restoring)
-                surface.Dialog(VrText(language, "Restore VR defaults?", "Сбросить настройки VR?"),
-                    VrText(language, "Your campaign saves will remain available.", "Сохранения кампании останутся доступны."),
-                    CancelBox, ConfirmBox, VrText(language, "Cancel", "Отмена"),
-                    VrText(language, "Restore", "Сбросить"), hover == 1, hover == 3);
+            surface.Button(RestoreBox, section == Section.Controls ? VrText(language, "Reset controls", "Сброс управления") :
+                VrText(language, "Restore Defaults", "Сброс настроек"), hover == 2, center: true);
+            DrawConfirmation(surface, profile, hover, language);
             return surface.Take();
+        }
+
+        private void DrawConfirmation(VrMenuSurface surface, VrFitProfile profile, int hover, VrLanguage language)
+        {
+            bool ru = language == VrLanguage.Russian;
+            string title, body, cancel, accept;
+            switch (confirmation)
+            {
+                case Confirmation.ReplaceBinding:
+                    var owner = profile.Controls.BindingFor(pendingButton).Value;
+                    string button = VrButtonBindings.Name(pendingButton, ru);
+                    string action = VrButtonBindings.ActionName(owner, ru);
+                    title = VrText(language, "Button already assigned", "Кнопка уже назначена");
+                    body = ru ? $"Кнопка «{button}» используется для действия «{action}». После замены у этого действия не будет кнопки."
+                        : $"{button} is assigned to {action}. Reassigning it leaves {action} unbound.";
+                    cancel = VrText(language, "Cancel", "Отмена");
+                    accept = VrText(language, "Reassign", "Заменить");
+                    break;
+                case Confirmation.LeaveUnbound:
+                    string names = string.Join(", ", VrButtonBindings.Actions.Where(action => profile.Controls.For(action) == VrButton.Unbound)
+                        .Select(action => VrButtonBindings.ActionName(action, ru)));
+                    title = VrText(language, "Some controls are unbound", "Есть действия без кнопок");
+                    body = names;
+                    cancel = VrText(language, "Keep editing", "Продолжить настройку");
+                    accept = VrText(language, "Leave anyway", "Выйти");
+                    break;
+                case Confirmation.Restore:
+                    title = section == Section.Controls ? VrText(language, "Reset controls?", "Сбросить управление?") :
+                        VrText(language, "Restore VR defaults?", "Сбросить настройки VR?");
+                    body = section == Section.Controls ? VrText(language, "Restore the default button and stick assignments.",
+                        "Восстановить стандартные назначения кнопок и стиков.") :
+                        VrText(language, "Your campaign saves will remain available.", "Сохранения кампании останутся доступны.");
+                    cancel = VrText(language, "Cancel", "Отмена");
+                    accept = VrText(language, "Restore", "Сбросить");
+                    break;
+                default: return;
+            }
+            surface.Dialog(title, body, CancelBox, ConfirmBox, cancel, accept, hover == 1, hover == 3);
         }
     }
 }

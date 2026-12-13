@@ -1,5 +1,5 @@
-Crysis 2 VR Preview
-===================
+Crysis 2 VR
+===========
 
 Start menu
   Crysis 2 VR opens Virtual Desktop.
@@ -15,11 +15,17 @@ Requirements
   Windows x64 and the original 2011 Crysis 2 patched to 1.9.
   Crysis 2 Mod SDK 1.1 installed into the original game folder.
   A working headset and OpenXR runtime such as Virtual Desktop or Quest Link.
-Setup copies game and SDK files locally. It includes a private .NET Desktop Runtime.
+On a first install, Setup copies the game and SDK files into the separate VR
+folder. It includes a private .NET Desktop Runtime.
 If Setup asks for the SDK, select Get SDK 1.1 or use an existing copy of
 Crysis_2_ModSDK_1.1_1107.exe. Select Check SDK file. Setup will only offer
 to run the copy that matches the verified Crytek installer. Install it into
 the original game folder, then return to Setup and select Recheck.
+
+Updating an existing installation
+  Run Setup again and select the existing Crysis 2 VR folder. Setup asks before
+  overwriting files. When the existing game copy passes its checks, Setup keeps
+  it and writes only changed or missing mod files. Saves and VR settings are kept.
 
 Saves and logs
   Saves: game\USER\SaveGames
@@ -28,7 +34,7 @@ Saves and logs
   Troubleshooting: game\Game.log and the most recent folder in sessions
 Uninstall through Settings > Apps > Installed apps. Saves and settings stay in
 the mod folder so you can back them up or use them again.
-This is an unsigned, free community preview. It includes no copy of Crysis 2 or the SDK installer.
+This is an unsigned, free community mod. It includes no copy of Crysis 2 or the SDK installer.
 
 This site is not endorsed by or affiliated with Crytek or Electronic Arts.
 Trademarks are the property of their respective owners. Game content © 2011 Crytek GmbH.

@@ -18,13 +18,15 @@ internal static unsafe partial class Program
         private const string Option = "--stereo-capture-dir";
         public const string BurstOption = "--stereo-capture-bursts";
         public const string CompactOption = "--stereo-capture-compact";
+        public const string GrabOption = "--stereo-grab-capture";
         private const long CompactByteBudget = 4 * 1024 * 1024;
 
         private readonly nint context;
         private readonly CaptureSlot[] slots;
         private readonly int width, height, stride, pixelBytes, sampleStep;
         private readonly bool rgba;
-        private readonly bool bursts, continuous, compact;
+        private readonly bool bursts, continuous, compact, grabCapture;
+        private long ByteBudget => grabCapture ? 48 * 1024 * 1024 : CompactByteBudget;
         private readonly string directory, trigger;
         private readonly Channel<Frame> pending = Channel.CreateBounded<Frame>(2);
         private readonly Task writer;
@@ -49,7 +51,7 @@ internal static unsafe partial class Program
         }
 
         public StereoPairCapture(nint device, nint context, int width, int height, int format, string directory, bool bursts,
-            int sampleStep = 1, bool continuous = false, bool compact = false)
+            int sampleStep = 1, bool continuous = false, bool compact = false, bool grabCapture = false)
         {
             this.context = context;
             this.sampleStep = sampleStep;
@@ -61,6 +63,7 @@ internal static unsafe partial class Program
             this.bursts = bursts;
             this.continuous = continuous;
             this.compact = compact;
+            this.grabCapture = grabCapture;
             this.directory = directory;
             Directory.CreateDirectory(directory);
             trigger = Path.Combine(directory, "capture.start");
@@ -98,7 +101,7 @@ internal static unsafe partial class Program
                 if (now < nextCheck) return;
                 nextCheck = now + 250;
                 if (!File.Exists(trigger)) return;
-                endAt = now + (compact ? 115000 : DurationMs);
+                endAt = now + (grabCapture ? 180000 : compact ? 115000 : DurationMs);
                 Console.WriteLine($"Stereo capture started tick={now}. Burst mode: {bursts}.");
             }
             if (now >= endAt || continuousSamples >= 1024)
@@ -109,7 +112,7 @@ internal static unsafe partial class Program
             if (!continuous && burstFramesRemaining == 0)
             {
                 if (now < nextFrame) return;
-                nextFrame = now + (compact ? 1000 : bursts ? BurstIntervalMs : IntervalMs);
+                nextFrame = now + (grabCapture ? 95 : compact ? 1000 : bursts ? BurstIntervalMs : IntervalMs);
                 if (bursts) burstFramesRemaining = FramesPerBurst;
             }
             CaptureSlot available = Array.Find(slots, static slot => !slot.Copy.HasValue);
@@ -192,7 +195,7 @@ internal static unsafe partial class Program
                 string name = $"right-left_{time.Serial:D8}_{time.Tick}_{time.Qpc}_{time.EyeKey}";
                 if (compact)
                 {
-                    if (compactBytes >= CompactByteBudget) return;
+                    if (compactBytes >= ByteBudget) return;
                     using var compressed = new MemoryStream();
                     ImageCodecInfo encoder = ImageCodecInfo.GetImageEncoders().First(codec => codec.FormatID == ImageFormat.Jpeg.Guid);
                     using var settings = new EncoderParameters(1);
@@ -202,7 +205,7 @@ internal static unsafe partial class Program
                         using var bitmap = new Bitmap(width, height, stride, PixelFormat.Format32bppRgb, (nint)data);
                         bitmap.Save(compressed, encoder, settings);
                     }
-                    if (compressed.Length <= CompactByteBudget - compactBytes)
+                    if (compressed.Length <= ByteBudget - compactBytes)
                     {
                         using var jpeg = new FileStream(Path.Combine(directory, name + ".jpg"), FileMode.CreateNew, FileAccess.Write, FileShare.Read);
                         compressed.WriteTo(jpeg);
@@ -210,7 +213,7 @@ internal static unsafe partial class Program
                     }
                     else
                     {
-                        compactBytes = CompactByteBudget;
+                        compactBytes = ByteBudget;
                         pending.Writer.TryComplete();
                         Console.WriteLine("Stereo snapshots reached the compact capture disk budget.");
                     }

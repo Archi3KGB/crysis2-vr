@@ -22,7 +22,7 @@ enum CampaignInterfacePrompt
     InterfaceOpenVisor, InterfaceZoomVisor, InterfaceArmor, InterfaceCloak, InterfaceNanovision, InterfaceFire,
     InterfaceWeaponSetup, InterfaceExplosives, InterfaceFindAmmo, InterfaceSlide, InterfaceLedge, InterfaceLeanLeft,
     InterfaceLeanRight, InterfaceLeanOver, InterfaceLookAt, InterfaceSpecial, InterfaceThrowObject, InterfaceReloadCheckpoint,
-    InterfaceOpenGate, InterfaceSuitModules, InterfaceVehiclePrimary, InterfaceVehicleSecondary, InterfaceEnterVehicle
+    InterfaceOpenGate, InterfaceSuitModules, InterfaceVehiclePrimary, InterfaceVehicleSecondary, InterfaceEnterVehicle, InterfaceReleaseGrab
 };
 
 static HANDLE g_interfaceMap;
@@ -232,7 +232,8 @@ static CampaignInterfacePrompt CampaignPromptKind(const unsigned char* record, W
     return ReadFormattedPromptKind(record, now);
 }
 
-static CampaignInterfacePrompt MissingCampaignSwitchPrompt(LONG64 now);
+static bool CampaignKeypadAvailable(LONG64 now);
+static DWORD CampaignHeldGrab(ULONGLONG now);
 
 static bool PublishCampaignPrompt(const unsigned char* record, WORD type, LONG64 now)
 {
@@ -244,9 +245,12 @@ static bool PublishCampaignPrompt(const unsigned char* record, WORD type, LONG64
     const bool canEnterVehicle = seat == CampaignOnFoot &&
         InterfaceSignalFresh(ReadInterfaceSignal(&g_campaignVehicleEntryTick), now, 160);
     CampaignInterfacePrompt prompt = staleFireHint ? InterfaceNone : stock;
+    if ((stock == InterfaceThrowObject || stock == InterfaceNone) && CampaignHeldGrab(now))
+        prompt = InterfaceReleaseGrab;
     if (canEnterVehicle && (staleFireHint || stock == InterfaceUse || stock == InterfaceNone))
         prompt = InterfaceEnterVehicle;
-    if (prompt == InterfaceNone && !staleFireHint) prompt = MissingCampaignSwitchPrompt(now);
+    const bool keypad = prompt == InterfaceNone && !staleFireHint && CampaignKeypadAvailable(now);
+    if (keypad) prompt = InterfaceUse;
     const LONG64 signal = (now << 8) | prompt;
     const LONG64 previous = InterlockedExchange64(&g_interfaceState->prompt, signal);
     static const bool trace = strstr(GetCommandLineA(), "-vr-interface-trace") != NULL;
@@ -259,7 +263,7 @@ static bool PublishCampaignPrompt(const unsigned char* record, WORD type, LONG64
     }
     if (staleFireHint) return true;
     const LONG64 shown = ReadInterfaceSignal(&g_interfaceState->promptShown);
-    return stock != InterfaceNone && (shown & 0xFF) == prompt &&
+    return (stock != InterfaceNone || keypad || prompt == InterfaceReleaseGrab) && (shown & 0xFF) == prompt &&
         InterfaceSignalFresh(shown >> 8, now, 450);
 }
 

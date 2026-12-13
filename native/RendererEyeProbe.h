@@ -49,14 +49,21 @@ static volatile LONG64 g_eyeSlotTick[2];
 static volatile LONG64 g_eyeSlotKey[2];
 static volatile LONG g_eyeSlotStereo[2];
 
-// The forearm sample is expressed in the same left-eye camera as the shared stereo frame.
+// These poses use the same left-eye camera as the shared stereo frame.
+static const int kMenuHandPoints = 21;
 struct StereoForearm
 {
     float wrist[3], elbow[3], dorsal[3], radius;
+    float menuHand[kMenuHandPoints][3], menuHandScale;
 };
-C_ASSERT(sizeof(StereoForearm) == 40);
+C_ASSERT(sizeof(StereoForearm) == 296);
 static StereoForearm g_eyeForearm[2];
-static void CaptureCampaignForearm(const float* camera, StereoForearm& sample);
+struct MenuEyeDepth
+{
+    float horizontal, vertical, farClip;
+};
+static MenuEyeDepth g_menuEyeDepth[2][2];
+static void CaptureCampaignForearm(const float* camera, StereoForearm& sample, bool menuOnly = false);
 static int RendererCommandSlot(void* renderer)
 {
     ULONG_PTR renderThread;
@@ -353,13 +360,24 @@ static void ObserveRendererEye(void* renderer, const float* camera)
     {
         StereoForearm& arm = g_eyeForearm[commandSlot];
         memset(&arm, 0, sizeof(arm));
-        if (campaign && !scripted && !vehicle && !scope && fabs(zoomScale - 1.0f) < 0.01f)
-            CaptureCampaignForearm(eyeCamera, arm);
+        if (campaign && !vehicle && !scope && fabs(zoomScale - 1.0f) < 0.01f)
+            CaptureCampaignForearm(eyeCamera, arm, scripted);
     }
     if (g_sharedSceneActive && g_sharedSceneSameCamera && live)
     {
         if (eye == 0) memcpy(g_sharedSceneFirstCamera, camera, sizeof(g_sharedSceneFirstCamera));
         else memcpy(eyeCamera, g_sharedSceneFirstCamera, sizeof(g_sharedSceneFirstCamera));
+    }
+    if (g_sharedSceneActive && commandSlot >= 0)
+    {
+        MenuEyeDepth& depth = g_menuEyeDepth[commandSlot][eye];
+        memset(&depth, 0, sizeof(depth));
+        if (live && g_symmetricEyes && g_eyeForearm[commandSlot].menuHandScale > 0.0f)
+        {
+            depth.vertical = (float)tan(eyeCamera[12] * 0.5f);
+            depth.horizontal = depth.vertical * eyeCamera[15];
+            depth.farClip = eyeCamera[24];
+        }
     }
     if (FloorDistanceAuditEnabled() && !FloorDistanceAuditMono()) ObserveFloorCamera(camera, eye);
     g_rendererCameraOriginal(renderer, camera);

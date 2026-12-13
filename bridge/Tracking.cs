@@ -116,7 +116,7 @@ internal static unsafe partial class Program
         return space;
     }
 
-    private static int Track(nint instance, ulong system, View* views)
+    private static int Track(nint instance, ulong system, View* views, bool touchPlus)
     {
         Check(xrGetInstanceProcAddr(instance, "xrGetD3D11GraphicsRequirementsKHR", out nint address), "D3D11 extension lookup", instance);
         var requirementsFn = (delegate* unmanaged<nint, ulong, GraphicsRequirements*, int>)address;
@@ -156,9 +156,14 @@ internal static unsafe partial class Program
             int hudLog = Array.IndexOf(options, "--campaign-hud-log");
             bool upgradePointer = suitSelector && hudLog >= 0 && hudLog + 1 < options.Length;
             using var rifle = suitSelector && options.Contains("--rifle-prototype") ? new RiflePosePublisher() : null;
-            using var movement = questMovement ? new QuestMovement(instance, session, suitSelector, upgradePointer || rifle != null, rifle != null) : null;
+            using var movement = questMovement ? new QuestMovement(instance, session, suitSelector,
+                upgradePointer || rifle != null, rifle != null, touchPlus) : null;
             using var suitOverlay = suitSelector ? new SuitSelectorOverlay(instance, session, context) : null;
-            using var upgrades = upgradePointer ? new UpgradesOverlay(instance, session, context) : null;
+            XrSystemProperties properties = new() { Type = 5 };
+            bool splitWeaponMenu = upgradePointer &&
+                xrGetSystemProperties(instance, system, &properties) == 0 &&
+                properties.MaxLayers >= UpgradesOverlay.MaxOverlayLayers + 1;
+            using var upgrades = upgradePointer ? new UpgradesOverlay(instance, session, device, context, splitWeaponMenu) : null;
             using var hud = hudLog >= 0 && hudLog + 1 < options.Length ? new CampaignHudState(options[hudLog + 1], options.Contains("--campaign-session")) : null;
             using var pause = upgradePointer ? new PauseOverlay(instance, session, context,
                 Path.Combine(Path.GetDirectoryName(Path.GetFullPath(options[hudLog + 1]))!, "vr-settings.json")) : null;
@@ -200,15 +205,13 @@ internal static unsafe partial class Program
         uint reportedOptics = 0;
         EyeView* bridgeEyes = stackalloc EyeView[2];
         ProjectionLayer projectionLayer = default;
-        Quad* overlay = stackalloc Quad[6];
+        Quad* overlay = stackalloc Quad[UpgradesOverlay.MaxOverlayLayers];
         float[] rifleMatrix = rifle == null ? null : new float[12];
         float[] handPoses = rifle == null ? null : new float[14];
         ProjectionView* projectionViews = stackalloc ProjectionView[2];
-        nint* projectionLayers = stackalloc nint[7]
-        {
-            (nint)(&projectionLayer), (nint)overlay, (nint)(overlay + 1), (nint)(overlay + 2), (nint)(overlay + 3),
-            (nint)(overlay + 4),(nint)(overlay + 5)
-        };
+        nint* projectionLayers = stackalloc nint[1 + UpgradesOverlay.MaxOverlayLayers];
+        projectionLayers[0] = (nint)(&projectionLayer);
+        for (int i = 0; i < UpgradesOverlay.MaxOverlayLayers; i++) projectionLayers[i + 1] = (nint)(overlay + i);
         bool focused = false;
         byte* data = stackalloc byte[4096];
         Quad* quads = stackalloc Quad[2];
@@ -251,6 +254,10 @@ internal static unsafe partial class Program
         using var campaignGame = campaignSession ? System.Diagnostics.Process.GetProcessById((int)gamePid) : null;
         bool? gameForeground = null;
         var lookTutorial = new CampaignLookTutorial();
+        var setupAim = new MenuRenderPose();
+        var menuRight = new MenuRenderPose();
+        var menuLeft = new MenuRenderPose();
+        int previousMenuPoseGap = 0;
         using var comfort = pause==null ? null : new VrComfortLayers(instance,session,context);
         using var scopeFade = options.Contains("--scope-fade") ? new ImmersiveScopeFade(instance, session, context) : null;
         var nativeMenuPointer = new NativeMenuPointer();
@@ -260,7 +267,6 @@ internal static unsafe partial class Program
         string turnControl = turnControlOption >= 0 && turnControlOption + 1 < options.Length
             ? options[turnControlOption + 1] : null;
         long nextTurnControlCheck = 0;
-        Pose? lastHeldWeapon = null;
         var nextFocusSample = TimeSpan.Zero;
         TimeSpan? testStartedAt = extendedTest || campaignSession ? null : TimeSpan.Zero;
         var deadline = campaignSession ? TimeSpan.MaxValue : TimeSpan.FromSeconds(testSeconds + (extendedTest ? 21d : 6d));
@@ -413,22 +419,65 @@ internal static unsafe partial class Program
                 bool lookHint = campaignSession && (hud?.Intro == true || sequencePose) && activePrompt == CampaignPrompt.Look;
                 if (lookTutorial.Observe(lookHint, inputFocused ? trackedHead : null, out int mouseX))
                     SubmitLookTutorialMouse(gamePid, mouseX);
-                bool upgradePointer = upgrades?.Begin(hud?.UpgradesOpen == true, inputFocused, trackedHead, now) == true;
-                bool trackModulesHands = sequencePose && hud?.UpgradesOpen == true && upgrades?.IsWeapon != true;
+                bool upgradePointer = upgrades?.Begin(hud?.UpgradesOpen == true, inputFocused, now) == true;
+                bool modulesOpen = hud?.UpgradesOpen == true && upgrades?.IsWeapon != true;
+                bool tutorialModules = modulesOpen && sequencePose;
                 bool pausePointer = pause?.Begin((hud?.PauseOpen == true && !flatScene) || flatMenu, inputFocused,
                     frame.ShouldRender != 0 && projection.Submitted > 0, trackedHead, now, language, atTitle:flatMenu) == true;
                 bool nativeTitle=pause?.NativeTitleSurface==true;
                 movement?.Poll(inputFocused && !playingVideo, movementHeading, local, frame.DisplayTime, trackedHead, menuOpen,
                     hud?.UpgradesOpen == true, upgradePointer, pausePointer || nativeTitle, pause?.ResumeRequested(now) == true,
                     rifle, physicalCrouch, roomScale, upgradePointer && upgrades.IsWeapon, pause?.MeasuringReach(now) == true,
-                    projection?.BodyHeading, pause?.Fit, vehicleSeat, activePrompt, sequencePose && !menuOpen, trackModulesHands);
+                    projection?.BodyHeading, pause?.Fit, vehicleSeat, activePrompt, sequencePose && !menuOpen, tutorialModules,
+                    campaignInterface?.VisorActive(now) == true);
                 if (movement?.NativeMenuBack == true)
                 {
                     if (nativeTitle) nativeMenuPointer.Back(gamePid);
                     else pause?.BackPressed(now, language);
                 }
-                if (upgradePointer && upgrades.Point(movement.RightAim, movement.MenuTrigger, now))
-                    movement.RequestModulesClose(now);
+                bool weaponSetup = upgradePointer && upgrades.IsWeapon;
+                bool trackWeaponSetup = weaponSetup && inputFocused && !flatScene && !inVehicle;
+                bool keepMenuHands = upgradePointer && inputFocused && !flatScene && !inVehicle;
+                bool keepGameplayPose = inputFocused && !flatScene && hud?.Intro != true &&
+                    (sequencePose || hud?.ScriptedCamera != true || hud.SuitCommunication) && !inVehicle &&
+                    (movement?.RetainingSuitGrip == true || !menuOpen);
+                bool drawHands = keepMenuHands || keepGameplayPose || modulesOpen && inputFocused && !flatScene && !inVehicle;
+                bool drawWeapon = trackWeaponSetup || keepGameplayPose && !modulesOpen;
+                int handHold = keepMenuHands ? MenuRenderPose.MenuHoldMs : MenuRenderPose.GameplayHoldMs;
+                Pose? heldAim = setupAim.Update(drawWeapon, movement?.RifleAim, now,
+                    holdMs: trackWeaponSetup ? MenuRenderPose.MenuHoldMs : MenuRenderPose.GameplayHoldMs);
+                Pose? heldRight = menuRight.Update(drawHands, movement?.RightGrip, now,
+                    movement?.RightSqueeze ?? 0, movement?.RightFingers ?? 0, holdMs: handHold);
+                Pose? leftSample = keepMenuHands || modulesOpen ? movement?.LeftGrip : movement?.VisualLeftGrip;
+                Pose? heldLeft = menuLeft.Update(drawHands, leftSample, now,
+                    movement?.LeftSqueeze ?? 0, movement?.LeftFingers ?? 0,
+                    persist: trackWeaponSetup && heldAim.HasValue && heldRight.HasValue, holdMs: handHold);
+                int poseGap = trackWeaponSetup
+                    ? (movement.RifleAim.HasValue ? 0 : 1) | (movement.RightGrip.HasValue ? 0 : 2) | (movement.LeftGrip.HasValue ? 0 : 4)
+                    : 0;
+                if (poseGap != previousMenuPoseGap)
+                {
+                    Console.WriteLine($"Weapon Setup tracking tick={now} missing: aim={(poseGap & 1) != 0}, right={(poseGap & 2) != 0}, left={(poseGap & 4) != 0}.");
+                    previousMenuPoseGap = poseGap;
+                }
+                MenuHandPose? menuHand = null;
+                if (upgradePointer)
+                {
+                    if (weaponSetup)
+                        upgrades.PlaceWeapon(trackedHead, heldAim, rifle?.ReadWeaponMenuMounts(now));
+                    else
+                        upgrades.PlaceModules(trackedHead, movement.LeftGrip, now);
+                    if (movement.LeftGrip is Pose indexHand)
+                        menuHand = rifle?.ReadMenuHand(indexHand, Environment.TickCount64);
+                    var tip = movement.MenuTrigger.Active != 0 && movement.MenuTrigger.Pressed == 0 &&
+                        (movement.LeftFingers & 0xFFu) <= 26 ? menuHand?.IndexTip : null;
+                    bool close = upgrades.Point(menuHand?.PointingRay ?? movement.LeftMenuAim, movement.MenuTrigger, now, tip);
+                    if (weaponSetup)
+                    {
+                        if (close || movement.WeaponMenuClose) upgrades.RequestWeaponClose(now);
+                    }
+                    else if (close) movement.RequestModulesClose(now);
+                }
                 if (pausePointer)
                 {
                     if (pause.ReplayProofInput(now,out Pose? proofAim,out ButtonState proofButton))
@@ -440,29 +489,20 @@ internal static unsafe partial class Program
                 if (rifle != null)
                 {
                     Pose rifleHead = trackedHead.GetValueOrDefault();
-                    Pose? inspection = upgradePointer && inputFocused ? upgrades.InspectionPose(lastHeldWeapon, now) : null;
-                    bool inspecting = inspection.HasValue;
-                    if (inputFocused && !menuOpen && movement.RifleAim.HasValue) lastHeldWeapon = movement.RifleAim;
-                    bool keepGameplayPose = inputFocused && !flatScene && hud?.Intro != true &&
-                        (sequencePose || hud?.ScriptedCamera != true || hud.SuitCommunication) && !inVehicle &&
-                        (movement.RetainingSuitGrip || (!menuOpen && !movement.SuitPanel.HasValue));
-                    Pose? requestedAim = inspection ?? (keepGameplayPose && !trackModulesHands ? movement.RifleAim : null);
-                    bool trackRifle = trackedHead.HasValue && requestedAim is Pose aim &&
+                    bool trackRifle = trackedHead.HasValue && heldAim is Pose aim &&
                         projection.TryRifleTransform(rifleHead, aim, rifleMatrix);
-                    Pose? requestedRight = inspection ?? movement.RightGrip;
-                    Pose? requestedLeft = trackModulesHands ? movement.LeftGrip : movement.VisualLeftGrip;
-                    bool trackHands = trackedHead.HasValue && inputFocused &&
-                        (inspecting ? trackRifle : keepGameplayPose || trackModulesHands) &&
-                        requestedRight is Pose rightHand && requestedLeft is Pose leftHand &&
+                    bool trackHands = trackedHead.HasValue && heldRight is Pose rightHand && heldLeft is Pose leftHand &&
                         projection.TryHandPose(rifleHead, rightHand, handPoses.AsSpan(0, 7)) &&
                         projection.TryHandPose(rifleHead, leftHand, handPoses.AsSpan(7, 7));
                     rifle.Write(trackRifle ? rifleMatrix : null, trackHands ? handPoses : null,
-                        inspecting || trackModulesHands ? 0u : movement.SupportedWeapon, inspecting ? 1 : movement.RightSqueeze, movement.LeftSqueeze,
+                        trackWeaponSetup || modulesOpen ? 0u : movement.SupportedWeapon,
+                        menuRight.Squeeze, menuLeft.Squeeze,
                         pause?.Fit.ScaledArmReachCm ?? 0, trackHands ? projection.ArmHeadOffset(rifleHead) : null,
-                        pause?.Fit.CharacterSize ?? 0, inspecting, !trackModulesHands && movement.HoldingGrenade, projection.RoomTurnCameraYaw,
-                        showFullBody: pause?.Fit.ShowFullBody ?? false,
-                        rightFingers: inspecting ? 0u : movement.RightFingers, leftFingers: inspecting ? 0u : movement.LeftFingers,
-                        standingEyeCm: pause?.Fit.StandingEyeCm ?? 0);
+                        pause?.Fit.CharacterSize ?? 0, holdingGrenade: !modulesOpen && !trackWeaponSetup && movement.HoldingGrenade,
+                        roomTurnCameraYaw: projection.RoomTurnCameraYaw, showFullBody: pause?.Fit.ShowFullBody ?? false,
+                        rightFingers: menuRight.Fingers, leftFingers: menuLeft.Fingers,
+                        standingEyeCm: pause?.Fit.StandingEyeCm ?? 0, menuPointing: upgradePointer && trackHands,
+                        leftSalute: trackHands && movement.LeftSalute);
                 }
                 ScopeMount? candidateOptic = rifle?.ReadScopeMount(Environment.TickCount64);
                 if (scopeFade != null && rifle != null && projection != null)
@@ -477,6 +517,7 @@ internal static unsafe partial class Program
                 {
                     projection.EnableSharpening = pause?.Fit.SceneSharpening != false;
                     projection.ScopeZoomHeld = movement?.WeaponZoomHeld == true;
+                    projection.ObserveGrabForCapture(rifle?.ReadHeldGrab(now) ?? 0, now);
                     projectionPrepared = projection.Prepare(local, &projectionLayer, projectionViews,
                         movement?.RifleAim, candidateOptic);
                     bool comfortCinema = !pausePointer && !upgradePointer &&
@@ -507,7 +548,8 @@ internal static unsafe partial class Program
                             {
                                 campaignUiFrame = true;
                                 overlayLayers = campaignInterface.Prepare(head, local, default, null, overlay, VehicleSeat.OnFoot,
-                                    Environment.TickCount64, language, out campaignUiShown, out wristUiShown, promptOnly: true);
+                                    Environment.TickCount64, language, out campaignUiShown, out wristUiShown,
+                                    promptOnly: true, fit: pause?.Fit, suitThumbRest: movement?.TouchSuitAvailable == true);
                             }
                         }
                     }
@@ -525,16 +567,20 @@ internal static unsafe partial class Program
                         }
                     }
                     else if (projectionPrepared && upgradePointer)
-                        overlayLayers = upgrades.Prepare(local, overlay, now, language);
+                        overlayLayers = upgrades.Prepare(local, overlay, now, language,
+                            projection.PresentedMenuHand, projectionViews, projection.PresentedMenuDepth);
                     else if (projectionPrepared && candidateOptic is ScopeMount scopeMount &&
                         projection.PrepareWeaponLens(local, trackedHead, movement?.RifleAim, scopeMount, now, overlay))
                     {
                         overlayLayers = 1;
                         opticLayer = scopeMount.Kind;
                     }
-                    else if (projectionPrepared && suitOverlay != null && movement?.SuitPanel is Pose suitPose)
+                    else if (projectionPrepared && suitOverlay != null && movement?.SuitPanelRotation is { } suitHeading &&
+                        SuitSelectorOverlay.TryPlaceOverHand(movement.VisualLeftGrip, suitHeading,
+                            pause?.Fit.SuitSelectorRaiseCm ?? 0, out Pose suitPose))
                     {
-                        suitOverlay.Prepare(local, suitPose, movement.HighlightedSuitChoice, overlay, language, movement.SuitSelectionConfirmed);
+                        suitOverlay.Prepare(local, suitPose, movement.HighlightedSuitChoice, overlay, language,
+                            movement.SuitConfirmationElapsed(now));
                         overlayLayers = 1;
                     }
                     else if (projectionPrepared && inputFocused && campaignInterface != null)
@@ -543,7 +589,8 @@ internal static unsafe partial class Program
                         bool promptOnly = hud?.CampaignOpen != true || hud.Intro;
                         var forearm = promptOnly || movement?.LeftGrip.HasValue != true ? null : projection.PresentedForearm;
                         overlayLayers = campaignInterface.Prepare(head, local, projection.PresentedLeftView, forearm,
-                            overlay, vehicleSeat, Environment.TickCount64, language, out campaignUiShown, out wristUiShown, promptOnly, pause?.Fit);
+                            overlay, vehicleSeat, Environment.TickCount64, language, out campaignUiShown, out wristUiShown,
+                            promptOnly, pause?.Fit, suitThumbRest: movement?.TouchSuitAvailable == true);
                         if(!promptOnly && comfort!=null && movement!=null)
                             overlayLayers+=comfort.Prepare(head,pause.Fit,movement.LastPublishedStick,movement.SnapTurning,
                                 projection.Fresh,frame.Period,now,overlay+overlayLayers);
@@ -646,6 +693,53 @@ internal static unsafe partial class Program
         }
         Console.WriteLine($"Fully tracked samples: {samples}.");
         return campaignGame?.HasExited == true || ((!extendedTest || exitRequested) && samples >= 2 && eyeGeometryRead && (preview == null || preview.Frames > 0) && (projection == null || projection.Submitted > 0)) ? 0 : 1;
+    }
+
+    private struct MenuRenderPose
+    {
+        public const int MenuHoldMs = 2500;
+        public const int GameplayHoldMs = 120;
+        private Pose? last;
+        private long tick;
+        public float Squeeze { get; private set; }
+        public uint Fingers { get; private set; }
+
+        public Pose? Update(bool active, Pose? sample, long now, float squeeze = 0, uint fingers = 0, bool persist = false,
+            int holdMs = MenuHoldMs)
+        {
+            if (!active)
+            {
+                this = default;
+                return null;
+            }
+            if (sample.HasValue)
+            {
+                last = sample;
+                tick = now;
+                Squeeze = squeeze;
+                Fingers = fingers;
+            }
+            // Button and menu input still uses live tracking.
+            return last.HasValue && now >= tick && (persist || now - tick <= holdMs) ? last : null;
+        }
+
+        public static void Check()
+        {
+            MenuRenderPose hold = default;
+            var pose = new Pose { Qw = 1, X = 0.3f };
+            if (!Nullable.Equals(hold.Update(true, pose, 100, 0.4f, 3), pose) ||
+                !Nullable.Equals(hold.Update(true, null, 800), pose) || hold.Squeeze != 0.4f || hold.Fingers != 3 ||
+                hold.Update(true, null, 2700).HasValue ||
+                !Nullable.Equals(hold.Update(true, null, 3800, persist: true), pose) ||
+                !Nullable.Equals(hold.Update(true, pose, 3000), pose) ||
+                hold.Update(false, null, 3100).HasValue || hold.Update(true, null, 3120).HasValue)
+                throw new InvalidOperationException("The menu did not hold and release its drawn pose correctly.");
+            hold.Update(true, pose, 4000, 0.4f, 3);
+            if (!Nullable.Equals(hold.Update(true, null, 4070, holdMs: GameplayHoldMs), pose) ||
+                hold.Update(true, null, 4121, holdMs: GameplayHoldMs).HasValue ||
+                hold.Update(false, pose, 4122, holdMs: GameplayHoldMs).HasValue)
+                throw new InvalidOperationException("Short gameplay pose gaps did not expire correctly.");
+        }
     }
 }
 

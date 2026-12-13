@@ -167,6 +167,10 @@ internal static unsafe partial class Program
                 gameStart.ArgumentList.Add("-vr-weapon-audit");
             }
             if (options.Contains("--campaign-menu-proof")) gameStart.ArgumentList.Add("-vr-menu-audit");
+            bool captureGrabs = options.Contains("--campaign-grab-audit");
+            if (captureGrabs) gameStart.ArgumentList.Add("-vr-grab-hand-audit");
+            if (pcOnly && options.Contains("--campaign-menu-hand-audit"))
+                gameStart.ArgumentList.Add("-vr-menu-hand-audit");
             if (bodyLab)
             {
                 string[] lab = { "-devmode", "-vr-arm-draw-trace", "-vr-contact-audit", "+map", "SDK_TestPad",
@@ -187,6 +191,12 @@ internal static unsafe partial class Program
             }
             else if (options.Contains("--campaign-resume") && Directory.Exists(saves) && Directory.EnumerateFiles(saves, "*.CSF").Any())
                 gameStart.ArgumentList.Add("+loadLastSave");
+            if (options.Contains("--campaign-keypad-check"))
+            {
+                foreach (string flag in new[] { "-devmode", "+wait_seconds", "10", "+playerGoto",
+                    "523.30", "353.02", "45.04", "0", "0", "135" })
+                    gameStart.ArgumentList.Add(flag);
+            }
             if (renderCheck)
             {
                 string[] route = renderCheckTimesSquare
@@ -266,12 +276,13 @@ internal static unsafe partial class Program
                     xrStart.ArgumentList.Add("--menu-proof");
                     xrStart.ArgumentList.Add(Path.Combine(logs,"menu-proof"));
                 }
-                if (captureBursts || compactCapture || options.Contains("--campaign-capture-stereo"))
+                if (captureGrabs || captureBursts || compactCapture || options.Contains("--campaign-capture-stereo"))
                 {
                     xrStart.ArgumentList.Add("--stereo-capture-dir");
                     xrStart.ArgumentList.Add(Path.Combine(logs, $"stereo-{attempt}"));
                     if (captureBursts) xrStart.ArgumentList.Add(StereoPairCapture.BurstOption);
-                    if (compactCapture) xrStart.ArgumentList.Add(StereoPairCapture.CompactOption);
+                    if (compactCapture || captureGrabs) xrStart.ArgumentList.Add(StereoPairCapture.CompactOption);
+                    if (captureGrabs) xrStart.ArgumentList.Add(StereoPairCapture.GrabOption);
                 }
                 using var session = Process.Start(xrStart) ?? throw new InvalidOperationException("The VR session could not start.");
                 using var output = File.Open(Path.Combine(logs, $"quest-{attempt}.log"), FileMode.Create, FileAccess.Write, FileShare.Read);

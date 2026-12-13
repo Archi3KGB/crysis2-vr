@@ -8,6 +8,7 @@ static const volatile LONG64* g_campaignMovieState;
 static volatile LONG64 g_nativeCampaignFilm;
 static void* CampaignRenderVariable(const char* name);
 static bool CampaignHasPlayer();
+static bool CampaignStealthGrabActive();
 static bool CampaignVideoPlaying();
 static void SetCampaignStereoMode(LONG wantStereo);
 
@@ -97,6 +98,7 @@ static bool CampaignKeepsTrackedSequencePose()
 {
     return CampaignTrackedSequencesEnabled() && !CampaignPresentationIsFlat() &&
         !(CampaignBridgeState() & 4) && (CampaignScriptedCamera() || (CampaignBridgeState() & 8) ||
+        CampaignStealthGrabActive() ||
         InterlockedCompareExchange(&g_campaignScriptedInputLock, 0, 0) != 0);
 }
 

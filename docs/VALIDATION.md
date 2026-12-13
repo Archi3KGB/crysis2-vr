@@ -1,4 +1,17 @@
-# Preview validation
+# Release validation
+
+## Crysis 2 VR 0.2.1
+
+| Item | Result |
+| --- | --- |
+| Windows Setup | `Crysis2VR-0.2.1-Setup.exe` |
+| SHA-256 | `6404557c3d98d5309f23fcccaa7867544b1ce8dd15dfc77e333002dd0853fad3` |
+| Existing-install upgrade | Setup completed with exit code 0 and no reboot. The final package reused the installed game and SDK, and all 515 bundled file hashes matched. Saves, profiles, and settings matched their pre-install hashes. Windows showed the new product name and version. |
+| Quest via Virtual Desktop | Development builds were checked for the suit selector, tracked Modules and Weapon Setup menus, fingertip selection and occlusion, relaxed hands, the SCARAB foregrip, and soldier and Ceph grabs. |
+| PC checks | Controller settings and remaps, hand gestures, support grips, pistol bracing, weapon swaps, and interaction checks passed. |
+| Compatibility | The installer can warn about source files that differ from the reference copy. Steam Maximum Edition compatibility remains under community testing. |
+
+## December 11, 2026 release
 
 | Item | Value |
 | --- | --- |
@@ -16,12 +29,12 @@
 | Clean install on Windows | Installed in a disposable folder using a local Crysis 2 1.9 and Mod SDK 1.1 installation. The packaged runtime started the game and the game generated the three local optic overrides. |
 | Checkpoint on the clean install | The installed build loaded the Roadblock checkpoint and completed the PC fixture’s vehicle exit and scoped weapon check. |
 | Uninstall on Windows | Removed the disposable installation’s executable and generated optic files. The test saves and VR settings retained their hashes. |
-| Public installer upgrade | Ran the published Setup over a registered preview installation. Setup returned exit code 0. Installed binaries matched the release payload. The Start menu link pointed to the installed launcher, and saves, profiles, VR settings, and checked source-game files retained their hashes. |
-| Normal play from Start | The player launched the installed preview from its Start menu shortcut, checked the VR menu, and confirmed that Quit Game closed the app. |
+| Public installer upgrade | Ran the published Setup over a registered VR installation. Setup returned exit code 0. Installed binaries matched the release payload. The Start menu link pointed to the installed launcher, and saves, profiles, VR settings, and checked source-game files retained their hashes. |
+| Normal play from Start | The player launched the installed mod from its Start menu shortcut, checked the VR menu, and confirmed that Quit Game closed the app. |
 | Quest via Virtual Desktop | The player confirmed Left Grip tank entry, Left Trigger rockets, the Reflex dot, and that the driver camera stayed behind the tank while aiming. They also saw all four difficulty choices and confirmed Quit Game. |
 | How to Play guide | The PC checks covered all five topics, English and Russian rendering, Next and Previous navigation, and controller hit targets. |
 
-This record covers the checks above. Reports from other PCs, OpenXR runtimes, and later checkpoints are welcome through the [preview feedback form](https://github.com/Archi3KGB/crysis2-vr/issues/new?template=preview-feedback.yml).
+This record covers the checks above. Reports from other PCs, OpenXR runtimes, and later checkpoints are welcome through the [feedback form](https://github.com/Archi3KGB/crysis2-vr/issues/new?template=preview-feedback.yml).
 
 ## Selected log lines
 

@@ -2,6 +2,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Drawing.Text;
+using System.Numerics;
 using System.Runtime.InteropServices;
 
 internal static unsafe partial class Program
@@ -9,12 +10,18 @@ internal static unsafe partial class Program
     private sealed class SuitSelectorOverlay : IDisposable
     {
         private const int Width = 960, Height = 600;
-        private const float WidthMeters = 0.9f;
+        private const int AnimationStepMs = 40;
+        private const int AnimationFrameCount = (int)(SuitGesture.ConfirmationMilliseconds / AnimationStepMs);
+        private const float WidthMeters = 0.46f;
+        private const float HandClearanceMeters = 0.10f;
+        private static readonly Quaternion TiltTowardEye = Quaternion.CreateFromAxisAngle(Vector3.UnitX, -MathF.PI / 12f);
         private readonly nint instance, context, chain;
         private readonly SwapImage[] images;
         private readonly bool rgba;
-        private readonly byte[][] art = new byte[16][];
-        private (SuitChoice Choice, VrLanguage Language, bool Confirmed)? uploaded;
+        private readonly Dictionary<(SuitChoice, VrLanguage), byte[]> art = new();
+        private readonly Dictionary<(SuitChoice, VrLanguage, int), byte[]> activation = new();
+        private readonly byte[] animatedUpload = new byte[Width * Height * 4];
+        private (SuitChoice Choice, VrLanguage Language, int Frame)? uploaded;
 
         public SuitSelectorOverlay(nint instance, nint session, nint context)
         {
@@ -30,6 +37,7 @@ internal static unsafe partial class Program
                 for (int i = 0; i < images.Length; i++) images[i].Type = 1000027001;
                 fixed (SwapImage* target = images)
                     Check(xrEnumerateSwapchainImages(chain, count, out count, target), "Find suit selector images", instance);
+                CacheActivationFrames();
             }
             catch
             {
@@ -38,9 +46,11 @@ internal static unsafe partial class Program
             }
         }
 
-        public void Prepare(nint local, Pose pose, SuitChoice choice, Quad* panel, VrLanguage language, bool confirmed = false)
+        public void Prepare(nint local, Pose pose, SuitChoice choice, Quad* panel, VrLanguage language, long? confirmationElapsed = null)
         {
-            if (uploaded != (choice, language, confirmed)) Upload(choice, language, confirmed);
+            int frame = confirmationElapsed is long elapsed && (choice is SuitChoice.Armor or SuitChoice.Cloak)
+                ? (int)Math.Clamp(elapsed / AnimationStepMs, 0, AnimationFrameCount - 1) : -1;
+            if (uploaded != (choice, language, frame)) Upload(choice, language, frame);
             *panel = new Quad
             {
                 Type = 36, Flags = 0x2 | 0x4, Space = local, Eye = 0, Pose = pose,
@@ -49,9 +59,50 @@ internal static unsafe partial class Program
             };
         }
 
-        private void Upload(SuitChoice choice, VrLanguage language, bool confirmed)
+        public static bool TryPlaceOverHand(Pose? leftHand, Quaternion heading, int raiseCm, out Pose panel)
         {
-            byte[] pixels = art[8 * (int)language + (confirmed ? 4 : 0) + (int)choice] ??= Rasterize(choice, language, confirmed);
+            panel = default;
+            if (leftHand is not Pose hand || !float.IsFinite(hand.X) || !float.IsFinite(hand.Y) || !float.IsFinite(hand.Z))
+                return false;
+
+            // Keep badge directions aligned with the gesture's starting view while the hand moves.
+            var rotation = heading * TiltTowardEye;
+            panel = new Pose
+            {
+                X = hand.X, Y = hand.Y + HandClearanceMeters + raiseCm / 100f, Z = hand.Z,
+                Qx = rotation.X, Qy = rotation.Y, Qz = rotation.Z, Qw = rotation.W
+            };
+            return true;
+        }
+
+        private void CacheActivationFrames()
+        {
+            foreach (var language in Enum.GetValues<VrLanguage>())
+            foreach (SuitChoice choice in new[] { SuitChoice.Armor, SuitChoice.Cloak })
+            {
+                art[(choice, language)] = Rasterize(choice, language, -1, new Rectangle(0, 0, Width, Height));
+                Rectangle bounds = ActivationBounds(choice);
+                for (int frame = 0; frame < AnimationFrameCount; frame++)
+                    activation[(choice, language, frame)] = Rasterize(choice, language, frame, bounds);
+            }
+        }
+
+        private void Upload(SuitChoice choice, VrLanguage language, int animationFrame)
+        {
+            var key = (choice, language);
+            if (!art.TryGetValue(key, out byte[] pixels))
+                pixels = art[key] = Rasterize(choice, language, -1, new Rectangle(0, 0, Width, Height));
+            if (animationFrame >= 0)
+            {
+                // Only the selected badge animates. Cache that region so the frame loop never redraws the art.
+                Buffer.BlockCopy(pixels, 0, animatedUpload, 0, pixels.Length);
+                Rectangle bounds = ActivationBounds(choice);
+                byte[] badge = activation[(choice, language, animationFrame)];
+                for (int y = 0; y < bounds.Height; y++)
+                    Buffer.BlockCopy(badge, y * bounds.Width * 4, animatedUpload,
+                        ((bounds.Y + y) * Width + bounds.X) * 4, bounds.Width * 4);
+                pixels = animatedUpload;
+            }
             FrameInfo acquire = new() { Type = 55 };
             Check(xrAcquireSwapchainImage(chain, &acquire, out uint index), "Acquire suit selector image", instance);
             WaitImage wait = new() { Type = 56, Timeout = long.MaxValue };
@@ -67,18 +118,18 @@ internal static unsafe partial class Program
                 FrameInfo release = new() { Type = 57 };
                 Check(xrReleaseSwapchainImage(chain, &release), "Release suit selector image", instance);
             }
-            uploaded = (choice, language, confirmed);
+            uploaded = (choice, language, animationFrame);
         }
 
-        private byte[] Rasterize(SuitChoice choice, VrLanguage language, bool confirmed)
+        private byte[] Rasterize(SuitChoice choice, VrLanguage language, int animationFrame, Rectangle bounds)
         {
-            using var image = DrawMenu(choice, language, confirmed);
-            var pixels = new byte[Width * Height * 4];
-            var bits = image.LockBits(new Rectangle(0, 0, Width, Height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            using var image = DrawMenu(choice, language, animationFrame);
+            var pixels = new byte[bounds.Width * bounds.Height * 4];
+            var bits = image.LockBits(bounds, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
             try
             {
-                for (int y = 0; y < Height; y++)
-                    Marshal.Copy(bits.Scan0 + y * bits.Stride, pixels, y * Width * 4, Width * 4);
+                for (int y = 0; y < bounds.Height; y++)
+                    Marshal.Copy(bits.Scan0 + y * bits.Stride, pixels, y * bounds.Width * 4, bounds.Width * 4);
             }
             finally { image.UnlockBits(bits); }
             if (rgba)
@@ -88,8 +139,15 @@ internal static unsafe partial class Program
         }
 
         private static readonly PointF Hub = new(480, 300);
+        private static readonly PointF ArmorCenter = new(172, 300), CloakCenter = new(632, 474);
         private const float BadgeRadius = 110;
         private const float HexagonHeightRatio = 0.8660254f;
+
+        private static Rectangle ActivationBounds(SuitChoice choice)
+        {
+            PointF center = choice == SuitChoice.Armor ? ArmorCenter : CloakCenter;
+            return new Rectangle((int)center.X - 121, (int)center.Y - 108, 242, 216);
+        }
 
         public static void CheckBadgeEdges()
         {
@@ -103,7 +161,34 @@ internal static unsafe partial class Program
             }
         }
 
-        public static Bitmap DrawMenu(SuitChoice choice, VrLanguage language = VrLanguage.English, bool confirmed = false)
+        public static void CheckActivationFrames()
+        {
+            foreach (SuitChoice choice in new[] { SuitChoice.Armor, SuitChoice.Cloak })
+            {
+                using var normal = DrawMenu(choice);
+                using var peak = DrawMenu(choice, animationFrame: 5);
+                using var final = DrawMenu(choice, animationFrame: AnimationFrameCount - 1);
+                Rectangle area = ActivationBounds(choice);
+                int affectedPixels = 0;
+                for (int y = 0; y < Height; y += 3)
+                {
+                    for (int x = 0; x < Width; x += 3)
+                    {
+                        Color original = normal.GetPixel(x, y);
+                        if (original != final.GetPixel(x, y))
+                            throw new InvalidOperationException("The activation must fade back to the regular badge.");
+                        if (original == peak.GetPixel(x, y)) continue;
+                        if (!area.Contains(x, y))
+                            throw new InvalidOperationException($"The {choice} activation escaped its texture region at ({x}, {y}).");
+                        affectedPixels++;
+                    }
+                }
+                if (affectedPixels < 500)
+                    throw new InvalidOperationException("The honeycomb must be visible across the active badge.");
+            }
+        }
+
+        public static Bitmap DrawMenu(SuitChoice choice, VrLanguage language = VrLanguage.English, int animationFrame = -1)
         {
             var image = new Bitmap(Width, Height, PixelFormat.Format32bppArgb);
             using var graphics = Graphics.FromImage(image);
@@ -112,9 +197,9 @@ internal static unsafe partial class Program
             graphics.SmoothingMode = SmoothingMode.AntiAlias;
             graphics.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
 
-            DrawOption(graphics, label, align, new PointF(172, 300), new PointF(291, 300), SuitChoice.Armor, choice, language, confirmed);
-            DrawOption(graphics, label, align, new PointF(480, 119), new PointF(480, 225), SuitChoice.Upgrades, choice, language, confirmed);
-            DrawOption(graphics, label, align, new PointF(632, 474), new PointF(555, 386), SuitChoice.Cloak, choice, language, confirmed);
+            DrawOption(graphics, label, align, ArmorCenter, new PointF(291, 300), SuitChoice.Armor, choice, language, animationFrame);
+            DrawOption(graphics, label, align, new PointF(480, 119), new PointF(480, 225), SuitChoice.Upgrades, choice, language, -1);
+            DrawOption(graphics, label, align, CloakCenter, new PointF(555, 386), SuitChoice.Cloak, choice, language, animationFrame);
 
             Color hubColor = choice == SuitChoice.None ? Color.FromArgb(179, 206, 208) : ModeColor(choice);
             using var hubEdge = new Pen(Color.FromArgb(143, hubColor), 2);
@@ -132,7 +217,7 @@ internal static unsafe partial class Program
         };
 
         private static void DrawOption(Graphics graphics, Font label, StringFormat align, PointF center,
-            PointF spokeEnd, SuitChoice option, SuitChoice choice, VrLanguage language, bool confirmed)
+            PointF spokeEnd, SuitChoice option, SuitChoice choice, VrLanguage language, int animationFrame)
         {
             bool selected = option == choice;
             Color accent = ModeColor(option);
@@ -140,6 +225,8 @@ internal static unsafe partial class Program
             PointF[] frame = Hexagon(center.X, center.Y, BadgeRadius);
             var bounds = new RectangleF(center.X - BadgeRadius, center.Y - halfHeight,
                 BadgeRadius * 2, halfHeight * 2);
+            float rimStrength = selected && animationFrame >= 0
+                ? DrawActivationMesh(graphics, center, frame, accent, animationFrame) : 0f;
 
             var spoke = new PointF(spokeEnd.X - Hub.X, spokeEnd.Y - Hub.Y);
             float distance = MathF.Sqrt(spoke.X * spoke.X + spoke.Y * spoke.Y);
@@ -163,13 +250,15 @@ internal static unsafe partial class Program
             DrawCorner(graphics, corner, trim[0], trim[5], trim[1]);
             DrawCorner(graphics, corner, trim[3], trim[2], trim[4]);
 
+            if (rimStrength > 0f)
+            {
+                using var glow = new Pen(Color.FromArgb((int)(78f * rimStrength), accent), 10f);
+                using var rim = new Pen(Color.FromArgb((int)(240f * rimStrength), accent), 2.9f);
+                graphics.DrawPolygon(glow, frame);
+                graphics.DrawPolygon(rim, frame);
+            }
             var transform = graphics.Save();
             graphics.TranslateTransform(center.X, center.Y - 23);
-            if (selected && confirmed)
-            {
-                using var rim = new Pen(Color.FromArgb(244, 238, 252, 255), 4.5f);
-                graphics.DrawPolygon(rim, Hexagon(center.X, center.Y, BadgeRadius + 4));
-            }
             DrawModeIcon(graphics, option, accent, selected);
             graphics.Restore(transform);
 
@@ -188,6 +277,39 @@ internal static unsafe partial class Program
             graphics.DrawString(caption, captionFont, shadow, textBounds, align);
             textBounds.Offset(0, -2);
             graphics.DrawString(caption, captionFont, foreground, textBounds, align);
+        }
+
+        private static float DrawActivationMesh(Graphics graphics, PointF center, PointF[] frame, Color accent, int animationFrame)
+        {
+            const float radius = 16f;
+            float rowHeight = radius * 2f * HexagonHeightRatio;
+            float reveal = Math.Clamp(animationFrame / 4f, 0f, 1f);
+            float intensity = Math.Clamp((AnimationFrameCount - 1 - animationFrame) / 8f, 0f, 1f);
+            if (reveal <= 0f || intensity <= 0f) return 0f;
+
+            var towardHub = Vector2.Normalize(new Vector2(Hub.X - center.X, Hub.Y - center.Y));
+            using var clip = new GraphicsPath();
+            clip.AddPolygon(frame);
+            var previous = graphics.Save();
+            graphics.SetClip(clip, CombineMode.Intersect);
+            for (int col = -5; col <= 5; col++)
+            {
+                for (int row = -4; row <= 4; row++)
+                {
+                    var offset = new Vector2(col * radius * 1.5f, (row + (col & 1) * 0.5f) * rowHeight);
+                    float along = Vector2.Dot(offset, towardHub);
+                    float wave = Math.Clamp((reveal * 245f - 115f + along) / 31f, 0f, 1f) * intensity;
+                    if (wave <= 0f) continue;
+                    PointF[] tile = Hexagon(center.X + offset.X, center.Y + offset.Y, radius - 1f);
+                    int fillAlpha = ((col * 3 + row * 5) & 3) == 0 ? 145 : 80;
+                    using var tileFill = new SolidBrush(Color.FromArgb((int)(fillAlpha * wave), accent));
+                    using var tileEdge = new Pen(Color.FromArgb((int)(240f * wave), accent), 2.25f);
+                    graphics.FillPolygon(tileFill, tile);
+                    graphics.DrawPolygon(tileEdge, tile);
+                }
+            }
+            graphics.Restore(previous);
+            return MathF.Min(1f, reveal * 1.8f) * intensity;
         }
 
         private static void DrawCorner(Graphics graphics, Pen pen, PointF point, PointF previous, PointF next)

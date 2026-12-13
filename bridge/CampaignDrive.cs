@@ -22,6 +22,7 @@ internal static unsafe partial class Program
         public bool PhysicalCrouch { get; set; }
         public int CharacterSize { get; set; }
         public int StandingEyeCm { get; set; } = 156;
+        public int ArmReachCm { get; set; }
         public float? CameraBaseYaw { get; set; }
         public float X { get; set; }
         public float Y { get; set; }
@@ -37,8 +38,11 @@ internal static unsafe partial class Program
         public float FreeLeftSqueeze { get; set; }
         public float LeftHandLift { get; set; }
         public float LeftHandRoll { get; set; }
+        public float[] LeftHandOrientation { get; set; }
+        public float[] LeftHandOffset { get; set; }
         public bool StockHands { get; set; }
         public bool FixedOpticHands { get; set; }
+        public bool WeaponMenuHand { get; set; }
         public bool ExclusiveScope { get; set; }
         public string Attachment { get; set; }
         public bool CaptureBurst { get; set; }
@@ -62,6 +66,8 @@ internal static unsafe partial class Program
         using var hands = new RiflePosePublisher();
         using var pad = new QuestStickPublisher();
         var crouch = new PhysicalCrouch();
+        CampaignSalute salute = default;
+        var grabGrip = new GrabGripRelease();
         var standingFit = new VrFitProfile(StandingEyeCm: 156);
         using var hud = new CampaignHudState(log, reportVideo: true);
         using var overlays = new CampaignInterfaceSource();
@@ -91,12 +97,15 @@ internal static unsafe partial class Program
         bool calibrated = false;
         Marshal.ThrowExceptionForHR(D3D11CreateDevice(0, 1, 0, 0x20, 0, 0, 7, out nint device, out _, out nint context));
         nint staging = 0;
+        var menuSceneDepth = new WeaponMenuSceneDepth(device, context);
         SharedStereoFrame source = null;
         SceneSharpening filter = null;
         SceneSharpening desktopColor = null;
         StereoPairCapture rawCapture = null;
         string rawDirectory = Path.Combine(directory, "raw-pairs");
         long pairs = 0, latestEyeKey = 0;
+        var menuViews = new Dictionary<long, (Pose Head, Pose Weapon, EyeView Left, EyeView Right)>();
+        var menuViewOrder = new Queue<long>();
         int scopePairs = 0, worldPairs = 0;
         CampaignPrompt previousPrompt = CampaignPrompt.None;
 
@@ -149,7 +158,8 @@ internal static unsafe partial class Program
                 eyes[1].Pose = head;
                 eyes[1].Pose.X += eyeOffset.X; eyes[1].Pose.Y += eyeOffset.Y; eyes[1].Pose.Z += eyeOffset.Z;
                 headset.RoomTurnCameraYaw = input.CameraBaseYaw;
-                if ((!paced || now >= nextEyeSample) && headset.Publish(head, eyes))
+                bool eyesPublished = (!paced || now >= nextEyeSample) && headset.Publish(head, eyes);
+                if (eyesPublished)
                 {
                     calibrated = true;
                     nextEyeSample = now + 14;
@@ -163,29 +173,55 @@ internal static unsafe partial class Program
                     Math.Clamp(input.WeaponYaw, -60, 60) * MathF.PI / 180);
                 var right = new Pose { X = hand.X, Y = hand.Y, Z = hand.Z, Qx = weaponRotation.X, Qy = weaponRotation.Y,
                     Qz = weaponRotation.Z, Qw = weaponRotation.W };
-                var reach = position + Vector3.Transform(new Vector3(input.Foregrip ? .08f : -.19f,
-                    -.25f + Math.Clamp(input.LeftHandLift, 0, .22f), input.Foregrip ? -.68f : -.43f), rotation);
+                Vector3 leftOffset = new(input.Foregrip ? .08f : -.19f,
+                    -.25f + Math.Clamp(input.LeftHandLift, 0, .22f), input.Foregrip ? -.68f : -.43f);
+                if (input.LeftHandOffset is { Length: 3 } relativeHand)
+                    leftOffset = new Vector3(relativeHand[0], relativeHand[1], relativeHand[2]);
+                var reach = position + Vector3.Transform(leftOffset, rotation);
+                if (input.WeaponMenuHand && eyesPublished)
+                {
+                    menuViews[headset.Key] = (head, right, eyes[0], eyes[1]);
+                    menuViewOrder.Enqueue(headset.Key);
+                    if (menuViewOrder.Count > 96) menuViews.Remove(menuViewOrder.Dequeue());
+                }
                 var leftRotation = rotation * Quaternion.CreateFromAxisAngle(Vector3.UnitZ,
                     Math.Clamp(input.LeftHandRoll, -90, 90) * MathF.PI / 180);
+                if (input.LeftHandOrientation is { Length: 4 } orientation)
+                {
+                    var local = new Quaternion(orientation[0], orientation[1], orientation[2], orientation[3]);
+                    if (local.LengthSquared() is >= 0.5f and <= 1.5f)
+                        leftRotation = rotation * Quaternion.Normalize(local);
+                }
                 var left = new Pose { X = reach.X, Y = reach.Y, Z = reach.Z,
                     Qx = leftRotation.X, Qy = leftRotation.Y, Qz = leftRotation.Z, Qw = leftRotation.W };
                 if (input.StockHands)
+                {
+                    salute = default;
                     hands.Write(null, null, 0u, 0f, 0f);
+                }
                 else if (headset.TryRifleTransform(head, right, grip) &&
                     headset.TryHandPose(head, right, handPoses.AsSpan(0, 7)) &&
                     headset.TryHandPose(head, left, handPoses.AsSpan(7, 7)))
                 {
                     uint item = input.Foregrip ? hands.ReadSupport(Environment.TickCount64)?.Item ?? 0 : 0;
                     bool holdingGrenade = input.HoldGrenade && hands.ReadGrenadesAvailable(Environment.TickCount64);
+                    uint leftFingers = PackFingerInputs(input.LeftIndex, input.LeftThumb);
+                    bool leftSalute = salute.Update(head, left,
+                        !input.Foregrip && !holdingGrenade && !hud.MenuOpen && !hud.UpgradesOpen && !hud.Intro &&
+                        !hud.VideoPlaying && !hud.ScriptedCamera && hands.ReadHeldGrab(stanceNow) == 0,
+                        input.FreeLeftSqueeze, leftFingers, stanceNow);
                     hands.Write(grip, handPoses, item, .9f, input.Foregrip || holdingGrenade ? .9f : input.FreeLeftSqueeze,
-                        headOffset: headset.ArmHeadOffset(head), characterSize: input.CharacterSize, showFullBody: input.FullBody,
+                        armReachCm: input.ArmReachCm, headOffset: headset.ArmHeadOffset(head), characterSize: input.CharacterSize, showFullBody: input.FullBody,
                         marineArms: hud.Intro, holdingGrenade: holdingGrenade,
                         rightFingers: PackFingerInputs(input.RightIndex, input.RightThumb),
-                        leftFingers: PackFingerInputs(input.LeftIndex, input.LeftThumb), standingEyeCm: input.StandingEyeCm);
+                        leftFingers: leftFingers, standingEyeCm: input.StandingEyeCm,
+                        menuPointing: input.WeaponMenuHand && hud.UpgradesOpen, leftSalute: leftSalute);
                 }
+                else salute = default;
 
                 bool acting = now - changeAt < Math.Clamp(input.Milliseconds, 0, 12000);
-                if (!string.IsNullOrEmpty(input.Attachment) && attachmentBridge.Read(Environment.TickCount64) is { IsWeapon: true } weapon)
+                if ((input.WeaponMenuHand || !string.IsNullOrEmpty(input.Attachment)) &&
+                    attachmentBridge.Read(Environment.TickCount64) is { IsWeapon: true } weapon)
                 {
                     equipped = weapon.Rows.Where(row => row.Equipped).Select(row => row.Id).ToArray();
                     int row = Array.FindIndex(weapon.Rows, option => option.Owned && option.Id == input.Attachment);
@@ -229,6 +265,8 @@ internal static unsafe partial class Program
                     MathF.Sign(landingX - line) * (jumpBody.Position.X - line) >= 0)
                     buttons |= 0x1000;
                 if (input.PhysicalCrouch) buttons = crouch.Apply(buttons, stanceNow);
+                buttons |= grabGrip.Update(hands.ReadHeldGrab(stanceNow), !input.StockHands,
+                    input.FreeLeftSqueeze >= 0.55f, (buttons & 0x100000u) != 0, stanceNow);
                 pad.Write(x, y, turn, buttons, calibrated, seat: hands.ReadVehicleSeat(Environment.TickCount64));
                 long gameNow = Environment.TickCount64;
                 hands.WriteScopeViewRequest(acting && input.ExclusiveScope, gameNow);
@@ -286,6 +324,7 @@ internal static unsafe partial class Program
                             else filter.CopySharpened(staging);
                         }
                         else if (save) source.CopyAcquired(context, staging);
+                        if (save && input.WeaponMenuHand) menuSceneDepth.Copy(source);
                     }
                     finally { source.Release(context); }
                     if (save)
@@ -337,6 +376,22 @@ internal static unsafe partial class Program
                             graphics.DrawImage(panel, x0 + eyeWidth, y0, width, height);
                         }
                         renderedOverlay = panelState;
+                        if (input.WeaponMenuHand && attachmentBridge.StockHidden && source.MenuHand is RenderedMenuHand menuHand &&
+                            menuViews.TryGetValue(source.EyeKey, out var menuView) &&
+                            attachmentBridge.Read(captureNow) is { IsWeapon: true } weaponMenu)
+                        {
+                            graphics.Flush();
+                            using var proof = (Bitmap)image.Clone();
+                            if (UpgradesOverlay.DrawWeaponMenuProof(proof, weaponMenu, menuView.Head, menuView.Weapon,
+                                menuView.Left, menuView.Right, menuHand, hud.Language, device, context, menuSceneDepth,
+                                hands.ReadWeaponMenuMounts(captureNow)))
+                            {
+                                image.Save(Path.Combine(directory, "weapon-menu-scene.jpg"), ImageFormat.Jpeg);
+                                proof.Save(Path.Combine(directory, "weapon-menu-proof.jpg"), ImageFormat.Jpeg);
+                                File.WriteAllText(Path.Combine(directory, "weapon-menu-proof.txt"),
+                                    $"Frame {source.LastSerial}, eye pose {source.EyeKey}, scene depth {menuSceneDepth.Eyes.HasValue}");
+                            }
+                        }
                         if (burst)
                         {
                             string folder = Path.Combine(directory, $"burst-{recording}-{input.Sequence}");
@@ -394,6 +449,7 @@ internal static unsafe partial class Program
             desktopColor?.Dispose();
             filter?.Dispose();
             source?.Dispose();
+            menuSceneDepth.Dispose();
             if (staging != 0) Marshal.Release(staging);
             Marshal.Release(context);
             Marshal.Release(device);

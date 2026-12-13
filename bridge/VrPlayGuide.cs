@@ -21,34 +21,34 @@ internal static unsafe partial class Program
                     "Flick the turn stick up to jump or down to crouch. Physical crouch also works when enabled.",
                     "Толкните стик поворота вверх для прыжка или вниз для приседа. Можно приседать телом."),
                 new("Sprint", "Бег",
-                    "Hold the rifle with both hands, lower it, and move to sprint. Raise it to return to normal speed.",
-                    "Держите оружие двумя руками, опустите его и двигайтесь. Поднимите оружие, чтобы замедлиться."),
+                    "Sprint while moving — {Sprint}. Lowering a two-handed rifle also starts a sprint.",
+                    "Бег на ходу — {Sprint}. Можно также опустить оружие, удерживая его двумя руками."),
                 new("Pause and calibrate", "Пауза и калибровка",
-                    "Tap Y to pause. Point with your right hand and squeeze its trigger. Set your height and reach under Fit.",
-                    "Нажмите Y для паузы. Укажите правой рукой и нажмите курок. Рост и размах рук — в калибровке.")),
+                    "Pause — {Pause}. Point with your right hand and squeeze its trigger. Set your height and reach under Fit.",
+                    "Пауза — {Pause}. Укажите правой рукой и нажмите курок. Рост и размах рук — в калибровке.")),
             new("Weapons and optics", "Оружие и прицелы",
                 new("Hold, aim and fire", "Хват, прицел и огонь",
-                    "Squeeze Left Grip close to the foregrip. Right Trigger fires. Left Trigger aims or zooms.",
-                    "Сожмите левый хват рядом с цевьём. Правый курок — огонь, левый — прицел или зум."),
+                    "Squeeze Left Grip near the foregrip. Right Trigger fires. Left Trigger zooms while you hold the foregrip or use the visor.",
+                    "Сожмите левый хват рядом с цевьём. Правый курок — огонь. Левый приближает при хвате за цевьё или в визоре."),
                 new("Reload and attachments", "Перезарядка и обвесы",
-                    "Tap A to reload. Hold A for Weapon Setup. Point and use Right Trigger. Click the right stick to close.",
-                    "Нажмите A для перезарядки. Удерживайте A для обвесов. Выбирайте правым курком. Правый стик — выход."),
+                    "{Reload} · tap to reload, hold for Weapon Setup. Point with the left hand and squeeze Left Trigger, or bring the menu close and tap. Click the right stick to close.",
+                    "{Reload} · нажатие — перезарядка, удержание — обвесы. Выберите указателем и левым курком или коснитесь пункта пальцем. Правый стик закрывает меню."),
                 new("Cycle weapons and explosives", "Смена оружия и взрывчатки",
-                    "Tap B for the next weapon. Hold B for explosives. Click the right stick to change the firing mode.",
-                    "Нажмите B для смены оружия. Удерживайте B для взрывчатки. Нажмите правый стик для смены режима огня."),
+                    "{Cycle} · tap for next weapon, hold for explosives. Change firing mode — {FireMode}.",
+                    "{Cycle} · нажатие — смена оружия, удержание — взрывчатка. Режим огня — {FireMode}."),
                 new("Use a scope", "Оптический прицел",
-                    "Raise the scope to your eye and squeeze Left Trigger. Move away from the scope to return to the normal view.",
-                    "Поднесите прицел к глазу и нажмите левый курок. Отведите оружие, чтобы вернуться к обычному виду.")),
+                    "Hold the foregrip, bring the scope to your eye and squeeze Left Trigger. Move away from the scope to return to the normal view.",
+                    "Возьмитесь за цевьё, поднесите прицел к глазу и нажмите левый курок. Отведите оружие, чтобы вернуться к обычному виду.")),
             new("Nanosuit and modules", "Нанокостюм и модули",
                 new("Open the suit selector", "Выбор режима костюма",
-                    "Hold the left stick click. Move your left hand toward the choice, then release the stick to confirm.",
-                    "Удерживайте нажатым левый стик. Двиньте левую руку к нужному значку и отпустите стик."),
+                    "Touch the left thumb rest, wave your left hand toward a choice, then lift your thumb to confirm.",
+                    "Коснитесь площадки слева, взмахните левой рукой к значку и уберите большой палец."),
                 new("Choose a mode", "Выбор режима",
-                    "Move left for Armor, down and right for Cloak, or up for Suit Modules. Tap the stick for Armor.",
-                    "Влево — броня, вниз-вправо — маскировка, вверх — модули. Короткое нажатие включает броню."),
+                    "Wave left for Armor, down-right for Cloak, or up for Modules. Without a thumb rest, hold the sprint button while stopped ({Sprint}).",
+                    "Влево — броня, вниз-вправо — маскировка, вверх — модули. Без сенсора на месте удерживайте кнопку бега ({Sprint})."),
                 new("Buy and change modules", "Покупка и смена модулей",
-                    "Collect Nano Catalyst. Point at a module and use Right Trigger to buy or equip it. An equipped module is active.",
-                    "Собирайте нанокатализатор. Выберите модуль правым курком, чтобы купить или установить его."),
+                    "Collect Nano Catalyst. Point with the left hand and squeeze Left Trigger, or tap a module to buy or equip it.",
+                    "Собирайте нанокатализатор. Наведите левую руку и нажмите левый курок или коснитесь модуля."),
                 new("Close the modules panel", "Выход из меню модулей",
                     "Click the left stick or select Close with the pointer and Right Trigger.",
                     "Нажмите левый стик или выберите «Закрыть» указателем и правым курком.")),
@@ -56,12 +56,15 @@ internal static unsafe partial class Program
                 new("Pick up and use", "Подбор и взаимодействие",
                     "Follow the prompt and squeeze Left Grip. Move your hand away from the foregrip to free it for interaction.",
                     "Следуйте подсказке и сожмите левый хват. Отведите руку от цевья перед взаимодействием."),
+                new("Grab and throw", "Захват и бросок",
+                    "Squeeze Left Grip at a Grab prompt. Release Left Grip to throw the prop or enemy.",
+                    "По подсказке «Схватить» сожмите левый хват. Отпустите хват, чтобы бросить предмет или врага."),
                 new("Grab and throw a grenade", "Захват и бросок гранаты",
                     "With grenades in stock, squeeze Left Grip at your left hip. Swing your hand and release the grip to throw.",
                     "Если есть гранаты, сожмите левый хват у левого бедра. Взмахните рукой и отпустите хват для броска."),
                 new("Visor and Nanovision", "Визор и нановидение",
-                    "Press X for the visor. Left Trigger zooms and Right Trigger tags. Squeeze Left Grip near your left temple for Nanovision.",
-                    "X — визор. Левый курок — зум, правый — метка. Для нановидения сожмите хват у левого виска."),
+                    "Visor — {Visor}. Left Trigger zooms and Right Trigger tags. Squeeze Left Grip near your left temple for Nanovision.",
+                    "Визор — {Visor}. Левый курок — зум, правый — метка. Для нановидения сожмите хват у левого виска."),
                 new("Melee", "Ближний бой",
                     "Swing a free fist to punch. Follow the prompt for kicks, heavy objects and contextual actions.",
                     "Для удара взмахните свободным кулаком. Для пинков и действий с предметами следуйте подсказкам.")),
@@ -107,16 +110,33 @@ internal static unsafe partial class Program
                         "Правый стик — ходьба, левый — поворот. Для обзора поворачивайте голову.");
                 if (page == 2 && i == 0 && profile.SuitUsesRightHand)
                     explanation = VrText(language,
-                        "Hold the left stick click. Move your right hand toward the choice, then release the stick to confirm.",
-                        "Удерживайте левый стик. Двиньте правую руку к нужному значку и отпустите стик.");
+                        "Touch the left thumb rest, wave your right hand toward a choice, then lift your thumb to confirm.",
+                        "Коснитесь площадки слева, взмахните правой рукой к значку и уберите большой палец.");
                 surface.Text(russian ? tip.RussianTitle : tip.Title, new(301, y, 780, 34));
-                surface.Paragraph(explanation, new(301, y + 37, 780, 62));
+                surface.Paragraph(ShowBindings(explanation, profile.Controls, russian), new(301, y + 37, 780, 62));
             }
             surface.Text($"{page + 1} / {Topics.Length}", new(432, 648, 175, 47), muted: true, center: true);
             if (page > 0)
                 surface.Button(Previous, VrText(language, "Previous", "Назад"), hover == PreviousHit, center: true);
             if (page + 1 < Topics.Length)
                 surface.Button(Next, VrText(language, "Next", "Далее"), hover == NextHit, center: true);
+        }
+
+        private static string ShowBindings(string text, VrButtonBindings bindings, bool russian)
+        {
+            if (!text.Contains('{')) return text;
+            foreach (VrControl control in VrButtonBindings.Actions)
+            {
+                VrButton button = bindings.For(control);
+                string name = russian ? button switch
+                {
+                    VrButton.LeftStick => "Левый стик (нажатие)",
+                    VrButton.RightStick => "Правый стик (нажатие)",
+                    _ => VrButtonBindings.Name(button, russian)
+                } : VrButtonBindings.Name(button, russian);
+                text = text.Replace($"{{{control}}}", name, StringComparison.Ordinal);
+            }
+            return text;
         }
     }
 }

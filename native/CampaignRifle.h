@@ -37,8 +37,20 @@ struct RiflePoseSample
     float opticOffset[3], opticDiameter;
     DWORD opticKind;
     volatile LONG scopeViewRequest;
+    volatile LONG64 heldGrabSample; // Tick in the high word, native entity ID in the low word.
+    ULONGLONG menuHandTick;
+    float menuHandPoints[kMenuHandPoints][3]; // wrist, then four points for each digit
+    float menuPointingLine[2][3]; // extended index tip and direction
+    ULONGLONG menuMountTick;
+    DWORD menuMountItem, menuMountHelpers;
+    float menuMounts[5][3]; // sight, barrel, underbarrel, selector, magazine in tracked-grip space
 };
-C_ASSERT(sizeof(RiflePoseSample) == 264);
+C_ASSERT(sizeof(RiflePoseSample) == 640);
+C_ASSERT(FIELD_OFFSET(RiflePoseSample, menuHandPoints) == 280);
+C_ASSERT(FIELD_OFFSET(RiflePoseSample, menuPointingLine) == 532);
+C_ASSERT(FIELD_OFFSET(RiflePoseSample, menuMounts) == 576);
+static const DWORD g_rifleMenuPointing = 1u << 26;
+static const DWORD g_rifleLeftSalute = 1u << 27;
 static const DWORD g_rifleHandsOnly = 32;
 static const DWORD g_rifleHoldingGrenade = 64;
 
@@ -46,7 +58,7 @@ static unsigned char *g_rifleGame, *g_rifleEntities;
 static PVOID volatile* g_riflePlayerViewSlot;
 static PVOID volatile* g_rifleAttachmentSlot;
 static RifleAttachmentUpdate g_rifleOriginalAttachment;
-static volatile LONG64 g_rifleActiveAttachment;
+static volatile LONG64 g_rifleActiveAttachment, g_campaignPropAttachment;
 static volatile LONG g_loggedRifleAttachment;
 static RiflePlayerView g_rifleOriginalView;
 static HANDLE g_rifleMap, g_rifleMutex;
@@ -100,7 +112,7 @@ static bool ReadRiflePose(ULONGLONG& now)
     if (!g_rifleData && now >= g_nextRifleOpen)
     {
         g_nextRifleOpen = now + 250;
-        g_rifleMap = OpenFileMappingA(FILE_MAP_WRITE, FALSE, "Local\\Crysis2-ArmsVehicle-Rifle-v4");
+        g_rifleMap = OpenFileMappingA(FILE_MAP_WRITE, FALSE, "Local\\Crysis2-ArmsVehicle-Rifle-v9");
         if (g_rifleMap)
         {
             g_rifleData = (RiflePoseSample*)MapViewOfFile(g_rifleMap, FILE_MAP_WRITE, 0, 0, sizeof(RiflePoseSample));
@@ -1071,6 +1083,26 @@ static bool CampaignHasPlayer()
 {
     return g_rifleGame && RifleClientActor();
 }
+
+static bool CampaignStealthGrabActive()
+{
+    // The stock player serializer reads inStealthKill from this byte.
+    static const unsigned char readInStealthKill[] = {0x0F,0xB6,0x81,0xBA,0x1B,0x00,0x00};
+    if (!g_rifleGame || memcmp(g_rifleGame + 0x70030, readInStealthKill, sizeof(readInStealthKill))) return false;
+    const unsigned char* actor = (const unsigned char*)RifleClientActor();
+    ULONG_PTR state;
+    return actor && SafePeek(actor + 0x1BBA, &state) && (BYTE)state == 1;
+}
+
+static DWORD CampaignStealthGrabTarget(void* actor)
+{
+    // The stock stealth sequence reads its target ID at offset 0x2C.
+    static const unsigned char getTarget[] = {0x8B,0x53,0x2C,0x4C,0x8B,0x00};
+    ULONG_PTR target;
+    return !memcmp(g_rifleGame + 0xC9DD8, getTarget, sizeof(getTarget)) &&
+        SafePeek((const unsigned char*)actor + 0x1BB4, &target) ? (DWORD)target : 0;
+}
+
 static void UseCampaignStockNear(bool enabled, const char* reason = "")
 {
     static void* variable;
@@ -1112,6 +1144,248 @@ static void* CampaignRenderEntity(DWORD id)
         !SafePeek((const void*)(table + 0x50), &getEntity) || !getEntity) return NULL;
     void* entity = ((void* (*)(void*, DWORD))getEntity)((void*)entitySystem, id);
     return entity && *(const void**)entity == g_rifleEntities + 0xC9680 ? entity : NULL;
+}
+
+struct CampaignGrab
+{
+    void* entity;
+    DWORD id;
+    bool itemSelected, actor;
+};
+
+static CampaignGrab ReadCampaignGrab(void* item)
+{
+    // Validate the pickup item's stock serializer, which reads its held entity and grab flag.
+    CampaignGrab grab = {};
+    if (!item || *(void**)item != g_rifleGame + 0x820378) return grab;
+    static const unsigned char objectField[] = {0x4C,0x8D,0x87,0x58,0x07,0x00,0x00};
+    static const unsigned char heldField[] = {0x4C,0x8D,0x87,0x71,0x07,0x00,0x00};
+    if (memcmp(g_rifleGame + 0x2DCDCF, objectField, sizeof(objectField)) ||
+        memcmp(g_rifleGame + 0x2DCDEB, heldField, sizeof(heldField))) return grab;
+    grab.itemSelected = true;
+    // Stock sets this flag when the grabbed entity resolves through the actor system.
+    static const unsigned char classifyActor[] = {0xC6,0x85,0x73,0x07,0x00,0x00,0x01};
+    ULONG_PTR held, object;
+    if (memcmp(g_rifleGame + 0x2D9375, classifyActor, sizeof(classifyActor)) ||
+        !SafePeek((unsigned char*)item + 0x771, &held) || (BYTE)held != 1 ||
+        !SafePeek((unsigned char*)item + 0x758, &object)) return grab;
+    grab.id = (DWORD)object;
+    grab.entity = CampaignRenderEntity(grab.id);
+    grab.actor = ((held >> 16) & 0xFF) == 1;
+    return grab;
+}
+
+static void PublishCampaignHeldGrab(DWORD held, ULONGLONG now)
+{
+    if (g_rifleData)
+        InterlockedExchange64(&g_rifleData->heldGrabSample, held ? ((LONG64)(DWORD)now << 32) | held : 0);
+}
+
+static UINT64 CampaignHeldGrabSample(ULONGLONG now)
+{
+    if (!g_rifleData) return 0;
+    const UINT64 sample = (UINT64)InterlockedCompareExchange64(&g_rifleData->heldGrabSample, 0, 0);
+    return (DWORD)now - (DWORD)(sample >> 32) <= 150 ? sample : 0;
+}
+
+static DWORD CampaignHeldGrab(ULONGLONG now)
+{
+    return (DWORD)CampaignHeldGrabSample(now);
+}
+
+static bool CampaignCanThrowHeldGrab(ULONGLONG now)
+{
+    const DWORD held = CampaignHeldGrab(now);
+    if (!held) return false;
+    void* actor = RifleClientActor();
+    void* item = actor ? ((RifleGetItem)(g_rifleGame + 0x225010))(NULL, actor) : NULL;
+    const CampaignGrab grab = ReadCampaignGrab(item);
+    return grab.id == held && grab.entity;
+}
+
+static void DrawCampaignGrabInWorld(const CampaignGrab& grab, ULONGLONG now)
+{
+    void* entity = grab.entity;
+    if (!entity) return;
+
+    // Draw the same native held entity through the VR world camera. The game still owns the grab and throw.
+    const ULONG_PTR* table = *(const ULONG_PTR**)entity;
+    const ULONG_PTR countSlots = table[0x238 / 8];
+    if (countSlots < (ULONG_PTR)g_rifleEntities || countSlots >= (ULONG_PTR)g_rifleEntities + 0xC9680) return;
+    int count = ((int (*)(void*))countSlots)(entity);
+    if (count <= 0 || count > 32) return;
+    const RifleGetSlotFlags getFlags = (RifleGetSlotFlags)(g_rifleEntities + 0x82C0);
+    const RifleSetSlotFlags setFlags = (RifleSetSlotFlags)(g_rifleEntities + 0x8280);
+    int changed = 0;
+    for (int slot = 0; slot < count; slot++)
+    {
+        unsigned int flags = getFlags(entity, slot);
+        if ((flags & 3u) == 3u)
+        {
+            setFlags(entity, slot, flags & ~2u);
+            changed++;
+        }
+    }
+    if (changed)
+    {
+        char line[128];
+        const int length = sprintf(line, "VR grab drew held entity in world tick=%I64u id=%u slots=%d actor=%u\n", now, grab.id, changed, grab.actor);
+        AppendTextFile("campaign_rifle.txt", line, length);
+    }
+}
+
+struct CampaignHeldActorSlot
+{
+    DWORD id;
+    float stock[12], applied[12];
+};
+static CampaignHeldActorSlot g_campaignHeldActorSlot;
+
+static void RestoreCampaignHeldActorSlot()
+{
+    CampaignHeldActorSlot& held = g_campaignHeldActorSlot;
+    void* entity = CampaignRenderEntity(held.id);
+    if (entity)
+    {
+        const float* current = ((RifleSlotLocal)(g_rifleEntities + 0x81D0))(entity, 0, false);
+        if (current && SameRifleMatrix(current, held.applied))
+            ((ArmSetSlotLocal)(g_rifleEntities + 0xBB10))(entity, 0, held.stock);
+    }
+    held.id = 0;
+}
+
+static ArmVector PlaceCampaignHeldActor(void* entity, DWORD id, const float* base,
+    const ArmVector& eye, ArmVector neck, ULONGLONG now)
+{
+    CampaignHeldActorSlot& held = g_campaignHeldActorSlot;
+    const ULONG_PTR* methods = *(const ULONG_PTR**)entity;
+    if (methods[0x258 / 8] != (ULONG_PTR)(g_rifleEntities + 0xBB10)) return neck;
+    const float* root = ((RifleEntityWorld)(g_rifleEntities + 0x7970))(entity);
+    const float* local = ((RifleSlotLocal)(g_rifleEntities + 0x81D0))(entity, 0, false);
+    if (!root || !local) return neck;
+
+    const ArmVector forward(base[1], base[5], 0);
+    const float length = forward.Length();
+    if (!(length > 0.15f)) return neck;
+    const ArmVector heading = forward*(1.0f / length);
+    const ArmVector right(heading.y, -heading.x, 0);
+    const float scale = CampaignCharacterScale();
+    const ArmVector chest = CampaignShoulderOffset(0, scale);
+    // Stand the visible neck in front of the player's body at a reachable height.
+    // The entity root stays attached to the stock grab, so the enemy AI and release keep their native state.
+    const ArmVector away = heading*(0.45f*scale) - right*(0.11f*scale) + ArmVector(0, 0, chest.z + 0.05f);
+    const ArmVector desired = eye + away;
+    const bool first = held.id != id;
+    float stock[12];
+    memcpy(stock, !first && SameRifleMatrix(local, held.applied) ? held.stock : local, sizeof(stock));
+    const ArmVector stockOffset(stock[3] - local[3], stock[7] - local[7], stock[11] - local[11]);
+    const ArmVector stockNeck = neck + ArmWorldPoint(root, stockOffset) - ArmWorldPoint(root, ArmVector());
+    const ArmVector delta = desired - stockNeck;
+    if (!(delta.Dot(delta) <= 2.25f))
+    {
+        RestoreCampaignHeldActorSlot();
+        return stockNeck;
+    }
+    const ArmVector move = ArmLocalPoint(root, ArmWorldPoint(root, ArmVector()) + delta);
+    held.id = id;
+    memcpy(held.stock, stock, sizeof(stock));
+    memcpy(held.applied, stock, sizeof(stock));
+    held.applied[3] += move.x;
+    held.applied[7] += move.y;
+    held.applied[11] += move.z;
+    if (!SameRifleMatrix(local, held.applied))
+        ((ArmSetSlotLocal)methods[0x258 / 8])(entity, 0, held.applied);
+    static const bool trace = strstr(GetCommandLineA(), "-vr-grab-clearance-audit") != NULL;
+    static ULONGLONG nextReport;
+    if (first || (trace && now >= nextReport))
+    {
+        nextReport = now + 180;
+        char line[184];
+        const ArmVector original = stockNeck - eye;
+        const int count = sprintf(line,
+            "VR held enemy placement tick=%I64u id=%u stock forward=%.3f height=%.3f VR forward=%.3f height=%.3f\n",
+            now, id, original.Dot(heading), original.z, away.Dot(heading), away.z);
+        AppendTextFile("campaign_rifle.txt", line, count);
+    }
+    return desired;
+}
+
+static bool CampaignGrabNeck(void* entity, DWORD combatTarget, const float* base, ULONGLONG now, ArmVector& target)
+{
+    if (!entity) return false;
+    ULONG_PTR slot[16] = {};
+    const ULONG_PTR* methods = *(const ULONG_PTR**)entity;
+    if (!((ArmSlotInfo)methods[0x240 / 8])(entity, 0, slot) || !slot[6]) return false;
+    void* character = (void*)slot[6];
+    const ULONG_PTR animation = (ULONG_PTR)GetModuleHandleA("CryAnimation.dll");
+    const ULONG_PTR* characterTable = *(const ULONG_PTR**)character;
+    if (!animation || (ULONG_PTR)characterTable != animation + 0x1871A0) return false;
+    void* skeleton = ((RifleGetObject)characterTable[5])(character);
+    if (!skeleton || *(const ULONG_PTR*)skeleton != animation + 0x187ED0) return false;
+    const ULONG_PTR* table = *(const ULONG_PTR**)skeleton;
+    const ArmJointId jointId = (ArmJointId)table[3];
+    int neck = jointId(skeleton, "Bip01 Neck");
+    if (neck < 0) neck = jointId(skeleton, "neck");
+    if (neck < 0)
+    {
+        int head = jointId(skeleton, "Bip01 Head");
+        if (head < 0) head = jointId(skeleton, "head");
+        if (head >= 0) neck = ((ArmParentId)table[4])(skeleton, head);
+    }
+    if (neck < 0) return false;
+    const ArmJoint* joint = ((ArmGetJoint)table[7])(skeleton, neck);
+    const float* world = ((RifleSlotWorld)(g_rifleEntities + 0x8190))(entity, 0);
+    if (!joint || !world) return false;
+    ArmVector center = ArmWorldPoint(world, joint->point);
+    const ArmVector head = (g_riflePose.handFlags & 4) != 0
+        ? ArmVector(g_riflePose.head[0], g_riflePose.head[1], g_riflePose.head[2]) : ArmVector();
+    const ArmVector eye = ArmWorldPoint(base, head);
+    if (combatTarget) center = PlaceCampaignHeldActor(entity, combatTarget, base, eye, center, now);
+    CampaignGrabDrawSample& draw = g_campaignGrabDraw;
+    const ArmVector distance = center - eye;
+    if (!(distance.Dot(distance) <= 1.44f)) return false;
+    // Put the palm against the near surface rather than through the neck joint.
+    const ArmVector side(eye.x - center.x, eye.y - center.y, 0);
+    const float length = side.Length();
+    target = center + (length > 0.01f ? side*(0.07f / length) : ArmVector());
+    draw.character = character;
+    draw.skeleton = skeleton;
+    draw.targetId = combatTarget;
+    draw.neck = neck;
+    draw.neckTarget = center;
+    draw.palmTarget = target;
+    draw.tick = now;
+    return true;
+}
+
+static void DrawCampaignPropAtPalm(const CampaignGrab& grab, void* item, const float* base,
+    const ArmVector& palm, ULONGLONG now)
+{
+    // The stock grip matrix includes the prop's authored pickup helper and original scale.
+    static const unsigned char gripTransform[] = {0x48,0x89,0x5C,0x24,0x10,0x48,0x89,0x74,0x24,0x18,0x57};
+    if (memcmp(g_rifleGame + 0x2DAD20, gripTransform, sizeof(gripTransform))) return;
+    const ArmRotation grip = CampaignGrenadeRotation(base);
+    const ArmVector right = grip.Rotate(ArmVector(1,0,0)), forward = grip.Rotate(ArmVector(0,1,0)),
+        up = grip.Rotate(ArmVector(0,0,1));
+    float world[12] = {
+        right.x, forward.x, up.x, palm.x,
+        right.y, forward.y, up.y, palm.y,
+        right.z, forward.z, up.z, palm.z
+    };
+    float local[12];
+    ((void (*)(void*, float*))(g_rifleGame + 0x2DAD20))(item, local);
+    for (int i = 0; i < 12; ++i)
+        if (!(fabs(local[i]) <= 6.0f)) return;
+    ApplyRendererEye(world, local);
+    const LONG64 previous = InterlockedExchange64(&g_campaignPropAttachment, ((LONG64)(DWORD)now << 32) | grab.id);
+    ((RifleSetEntityWorld)(g_rifleEntities + 0xB7D0))(grab.entity, world, 0);
+    if ((DWORD)previous != grab.id)
+    {
+        char line[146];
+        const int count = sprintf(line, "VR prop followed left palm tick=%I64u id=%u class=%s\n",
+            now, grab.id, CampaignEntityClass(grab.entity));
+        AppendTextFile("campaign_rifle.txt", line, count);
+    }
 }
 
 static bool CampaignHeldEntityHidden(void* entity)
@@ -1207,6 +1481,83 @@ static void DrawMountedGunInWorld(void* actorEntity, void* item)
 
 #include "CampaignOpticAudit.h"
 #include "CampaignScopePlacement.h"
+
+static void PublishWeaponMenuMounts(const float* base, float scale, ULONGLONG now)
+{
+    if (!WeaponSetupIsOpen() || !g_rifleData || !g_rifleSlot.item) return;
+    static ULONGLONG nextSample;
+    static DWORD lastItem;
+    static ArmVector model[5];
+    static DWORD helpers;
+    if (lastItem != g_rifleSlot.id || now >= nextSample)
+    {
+        const ArmVector grip = g_rifleSlot.grip->right.point;
+        const ArmVector muzzle(g_rifleSlot.muzzle[0], g_rifleSlot.muzzle[1], g_rifleSlot.muzzle[2]);
+        model[1] = muzzle.Dot(muzzle) > 0.0025f ? muzzle : grip + ArmVector(0, 0.30f, 0.10f);
+        model[0] = ArmVector(0, grip.y + (model[1].y - grip.y) * 0.32f, model[1].z + 0.025f);
+        model[2] = g_rifleSlot.grip->support == WeaponSupportForegrip ? g_rifleSlot.grip->left.point :
+            ArmVector(0, grip.y + (model[1].y - grip.y) * 0.58f, model[1].z - 0.04f);
+        model[3] = grip + ArmVector(0.015f, 0.022f, 0.078f);
+        const bool pistol = g_rifleSlot.grip->support == WeaponSupportPistol;
+        const float magForward = pistol ? 0.012f : max(0.05f, min(0.16f, (model[1].y - grip.y) * 0.22f));
+        model[4] = grip + ArmVector(0, magForward, pistol ? -0.055f : -0.035f);
+        helpers = muzzle.Dot(muzzle) > 0.0025f ? 2u : 0u;
+        const char* names[] = { g_rifleSlot.sniperScope ? "attachment_sniper" : "attachment_top",
+            "attachment_barrel", "attachment_bottom" };
+        const RifleHelperPos read = (RifleHelperPos)(g_rifleGame + 0x2415A0);
+        for (int i = 0; i < 3; ++i)
+        {
+            float point[3] = {};
+            read(g_rifleSlot.item, point, 0, names[i], false, false);
+            const ArmVector mount(point[0], point[1], point[2]);
+            const float radius = mount.Dot(mount);
+            if (radius >= 0.0004f && radius <= 1.6f)
+            {
+                model[i] = mount;
+                helpers |= 1u << i;
+            }
+        }
+        float clip[3] = {};
+        read(g_rifleSlot.item, clip, 0, "magazine", false, false);
+        const ArmVector magazine(clip[0], clip[1], clip[2]);
+        if (magazine.Dot(magazine) >= 0.0004f && magazine.Dot(magazine) <= 1.6f)
+        {
+            model[4] = magazine;
+            helpers |= 16u;
+        }
+        if (lastItem != g_rifleSlot.id)
+        {
+            char line[200];
+            const ArmVector sight = model[0] - grip, barrel = model[1] - grip, lower = model[2] - grip;
+            int count = sprintf(line, "Weapon menu mounts id=%u helpers=%u forward=(%.3f,%.3f,%.3f)\n",
+                g_rifleSlot.id, helpers, sight.y, barrel.y, lower.y);
+            AppendTextFile("campaign_rifle.txt", line, count);
+        }
+        lastItem = g_rifleSlot.id;
+        nextSample = now + 150;
+    }
+
+    const float* world = g_rifleSlot.world;
+    const float* aim = g_riflePose.matrix;
+    const ArmVector palm = ArmWorldPoint(base, ArmVector(aim[3], aim[7], aim[11]));
+    float offsets[5][3];
+    for (int i = 0; i < 5; ++i)
+    {
+        const ArmVector delta = ArmWorldPoint(world, model[i] * scale) - palm;
+        offsets[i][0] = delta.Dot(ArmVector(world[0], world[4], world[8]));
+        offsets[i][1] = delta.Dot(ArmVector(world[2], world[6], world[10]));
+        offsets[i][2] = -delta.Dot(ArmVector(world[1], world[5], world[9]));
+    }
+    const DWORD lock = WaitForSingleObject(g_rifleMutex, 0);
+    if (lock == WAIT_OBJECT_0)
+    {
+        g_rifleData->menuMountTick = now;
+        g_rifleData->menuMountItem = g_rifleSlot.id;
+        g_rifleData->menuMountHelpers = helpers;
+        memcpy(g_rifleData->menuMounts, offsets, sizeof(offsets));
+    }
+    if (lock == WAIT_OBJECT_0 || lock == WAIT_ABANDONED) ReleaseMutex(g_rifleMutex);
+}
 
 static bool AttachCampaignSightForAudit(void* actor, const char* name)
 {
@@ -1448,7 +1799,7 @@ static void UpdateRifleView(void* viewObject, const void* params)
     if (actor != RifleClientActor()) return;
     void* actorEntity = *(void**)((unsigned char*)actor + 0x18);
     const bool sequencePose = CampaignKeepsTrackedSequencePose();
-    const bool modulesPose = sequencePose && CampaignSuitModulesMenuActive(now);
+    const bool modulesPose = CampaignSuitModulesMenuActive(now);
     const float* actorWorld = actorEntity && *(const void**)actorEntity == g_rifleEntities + 0xC9680
         ? ((RifleEntityWorld)(g_rifleEntities + 0x7970))(actorEntity) : NULL;
     float base[12];
@@ -1467,8 +1818,11 @@ static void UpdateRifleView(void* viewObject, const void* params)
         ResetCampaignContacts();
         g_contactActor = actorEntity;
     }
-    if (CampaignPresentationIsFlat() || (CampaignScriptedCamera() && !sequencePose && !(suitCall && tracked)))
+    if (CampaignPresentationIsFlat() || (CampaignScriptedCamera() && !sequencePose && !modulesPose && !(suitCall && tracked)))
     {
+        PublishCampaignHeldGrab(0, now);
+        InterlockedExchange64(&g_campaignPropAttachment, 0);
+        RestoreCampaignHeldActorSlot();
         ResetCampaignContacts();
         RestoreCampaignArms(actorEntity);
         DrawMountedGunInWorld(actorEntity, NULL);
@@ -1500,6 +1854,9 @@ static void UpdateRifleView(void* viewObject, const void* params)
     if (!g_rifleData && !g_rifleSlot.item) return;
     if (seat != CampaignOnFoot)
     {
+        PublishCampaignHeldGrab(0, now);
+        InterlockedExchange64(&g_campaignPropAttachment, 0);
+        RestoreCampaignHeldActorSlot();
         ResetCampaignContacts();
         RestoreCampaignArms(actorEntity);
         PublishCampaignVisor(false, now);
@@ -1523,6 +1880,25 @@ static void UpdateRifleView(void* viewObject, const void* params)
     const bool visor = !_stricmp(itemClass, "Binoculars");
     PublishCampaignVisor(visor, now);
     const bool unarmed = !item || !_stricmp(itemClass, "NoWeapon") || !_stricmp(itemClass, "Fists");
+    const bool stealthGrab = CampaignStealthGrabActive();
+    static bool previousStealthGrab;
+    if (stealthGrab != previousStealthGrab)
+    {
+        previousStealthGrab = stealthGrab;
+        char line[104];
+        const int length = sprintf(line, "VR stealth grab pose active=%d tick=%I64u\n", stealthGrab, now);
+        AppendTextFile("campaign_rifle.txt", line, length);
+    }
+    const CampaignGrab grab = stockIntro || stealthGrab ? CampaignGrab() : ReadCampaignGrab(item);
+    const DWORD combatTarget = fresh && grab.actor && grab.entity ? grab.id : 0;
+    if (!combatTarget) g_campaignGrabDraw.targetId = 0;
+    if (g_campaignHeldActorSlot.id && g_campaignHeldActorSlot.id != combatTarget)
+        RestoreCampaignHeldActorSlot();
+    DrawCampaignGrabInWorld(grab, now);
+    const bool holdingProp = grab.entity && !grab.actor;
+    PublishCampaignHeldGrab(grab.entity ? grab.id : 0, now);
+    if (!holdingProp) InterlockedExchange64(&g_campaignPropAttachment, 0);
+    const bool independentHands = modulesPose || stealthGrab || grab.itemSelected;
     const DWORD grenades = FindCampaignGrenades(actor, itemClass, now);
     PublishCampaignEquipment(actor, visor ? NULL : item, grenades, now);
     const LONG64 previousVisor = InterlockedExchange64(&g_questVisorTick, visor ? (LONG64)now : 0);
@@ -1548,7 +1924,7 @@ static void UpdateRifleView(void* viewObject, const void* params)
     else ResetCampaignContacts();
     const bool beltGrenade = UpdateCampaignGrenade(actor, item, base, grenades, visor, fresh && !inspecting, now);
     InterlockedExchange(&g_questBeltGrenadeActive, g_campaignGrenade.item != 0);
-    if (!modulesPose && !fresh && !g_rifleSlot.item)
+    if (!independentHands && !fresh && !g_rifleSlot.item)
     {
         RestoreCampaignArms(actorEntity);
         UseCampaignStockNear(true, "no current tracked hands");
@@ -1564,8 +1940,8 @@ static void UpdateRifleView(void* viewObject, const void* params)
             base[11] - actorWorld[11] >= 0.25f && base[11] - actorWorld[11] <= 2.25f;
     }
     else emptyHands = false;
-    // The tutorial has its own stock first-person arm animation. Draw the tracked hands independently of its item.
-    const bool modulesHands = modulesPose && fresh && (g_riflePose.handFlags & 1) != 0;
+    // Menus and grabs can draw a stock arm. Use the tracked hand rig independently of the native item.
+    const bool independentHandPose = independentHands && fresh && (g_riflePose.handFlags & 1) != 0;
     void* entity = NULL;
     DWORD id = 0;
     const ULONG_PTR itemType = item ? *(const ULONG_PTR*)item - (ULONG_PTR)g_rifleGame : 0;
@@ -1576,13 +1952,30 @@ static void UpdateRifleView(void* viewObject, const void* params)
         id = *(const DWORD*)(data + 0x10);
         if (entity && *(const void**)entity != g_rifleEntities + 0xC9680) entity = NULL;
     }
-    if (beltGrenade || !entity || !id)
+    if (beltGrenade || grab.itemSelected || stealthGrab || !entity || !id)
     {
-        ArmVector leftPalm;
-        const bool armsApplied = (modulesHands || ((unarmed || beltGrenade) && emptyHands)) &&
-            ApplyCampaignArms(actorEntity, base, NULL, 1.0f, false, now, beltGrenade ? &leftPalm : NULL);
+        ArmVector leftPalm, neck;
+        void* grabbedActor = stealthGrab ? CampaignRenderEntity(CampaignStealthGrabTarget(actor)) :
+            grab.actor ? grab.entity : NULL;
+        const bool gripNeck = independentHandPose && CampaignGrabNeck(grabbedActor, combatTarget, base, now, neck);
+        if (!gripNeck && g_campaignHeldActorSlot.id) RestoreCampaignHeldActorSlot();
+        const bool armsApplied = (independentHandPose || ((unarmed || beltGrenade) && emptyHands)) &&
+            ApplyCampaignArms(actorEntity, base, NULL, 1.0f, false, now,
+                beltGrenade || holdingProp ? &leftPalm : NULL, gripNeck ? &neck : NULL,
+                gripNeck && combatTarget != 0);
+        if (armsApplied && holdingProp) DrawCampaignPropAtPalm(grab, item, base, leftPalm, now);
+        else InterlockedExchange64(&g_campaignPropAttachment, 0);
+        static void* previousNeckTarget;
+        if (gripNeck && armsApplied && grabbedActor != previousNeckTarget)
+        {
+            char line[145];
+            const int count = sprintf(line, "VR grab anchored on neck tick=%I64u class=%s stealth=%u\n",
+                now, CampaignEntityClass(grabbedActor), stealthGrab);
+            AppendTextFile("campaign_rifle.txt", line, count);
+        }
+        previousNeckTarget = gripNeck && armsApplied ? grabbedActor : NULL;
         if (!armsApplied) RestoreCampaignArms(actorEntity);
-        UseCampaignStockNear(!modulesPose && !armsApplied && !beltGrenade, "stock item or unarmed fallback");
+        UseCampaignStockNear(!independentHands && !armsApplied && !beltGrenade, "stock item or unarmed fallback");
         if (beltGrenade && g_campaignGrenade.wasHeld)
         {
             if (!armsApplied) leftPalm = ArmWorldPoint(base, g_campaignGrenade.hand);
@@ -1602,22 +1995,22 @@ static void UpdateRifleView(void* viewObject, const void* params)
     const float* current = ((RifleEntityWorld)(g_rifleEntities + 0x7970))(entity);
     if (!current || !slotLocal)
     {
-        if (!modulesHands || !ApplyCampaignArms(actorEntity, base, NULL, 1.0f, false, now))
+        if (!independentHandPose || !ApplyCampaignArms(actorEntity, base, NULL, 1.0f, false, now))
             RestoreCampaignArms(actorEntity);
-        UseCampaignStockNear(!modulesPose, "no tracked item slot");
+        UseCampaignStockNear(!independentHands, "no tracked item slot");
         return;
     }
     const bool sameSlot = item == g_rifleSlot.item && entity == g_rifleSlot.entity && id == g_rifleSlot.id;
     const bool ownTransform = sameSlot && SameRifleMatrix(current, g_rifleSlot.applied);
-    if (!tracked || modulesPose)
+    if (!tracked || independentHands)
     {
         if (ownTransform) setWorld(entity, g_rifleSlot.stock, 0);
         if (sameSlot && flags == g_rifleSlot.appliedFlags && flags != g_rifleSlot.stockFlags)
             setFlags(entity, 0, g_rifleSlot.stockFlags);
-        const bool armsApplied = (modulesHands || (!(flags & 1) && emptyHands)) &&
+        const bool armsApplied = (independentHandPose || (!(flags & 1) && emptyHands)) &&
             ApplyCampaignArms(actorEntity, base, NULL, 1.0f, false, now);
         if (!armsApplied) RestoreCampaignArms(actorEntity);
-        UseCampaignStockNear(!modulesPose && !armsApplied, "stock first-person fallback");
+        UseCampaignStockNear(!independentHands && !armsApplied, "stock first-person fallback");
         PublishWeaponSupport(0, 0, NULL);
         InterlockedExchange64(&g_rifleActiveAttachment, 0);
         g_rifleSlot.item = NULL;
@@ -1723,6 +2116,7 @@ static void UpdateRifleView(void* viewObject, const void* params)
         return;
     }
     if (emptyHands && !c4 && !carriedHmg) RestoreCampaignHeldVisibility(entity, id, now);
+    PublishWeaponMenuMounts(base, modelScale, now);
     UseCampaignStockNear(false);
     const ULONGLONG stamp = ((ULONGLONG)(DWORD)now << 32) | id;
     InterlockedExchange64(&g_rifleActiveAttachment, (LONG64)stamp);
@@ -1814,6 +2208,8 @@ static void KeepTrackedAttachmentInWorld(void* object, void* attachment)
     const ULONGLONG state = (ULONGLONG)InterlockedCompareExchange64(&g_rifleActiveAttachment, 0, 0);
     const DWORD id = *(const DWORD*)((const unsigned char*)object + 8);
     const DWORD age = (DWORD)GetTickCount64() - (DWORD)(state >> 32);
+    const UINT64 prop = (UINT64)InterlockedCompareExchange64(&g_campaignPropAttachment, 0, 0);
+    if (prop && (DWORD)prop == id && (DWORD)GetTickCount64() - (DWORD)(prop >> 32) <= 150) return;
     if (state && (DWORD)state == id && age <= 150)
     {
         if (InterlockedCompareExchange(&g_loggedRifleAttachment, 1, 0) == 0)
@@ -2044,42 +2440,69 @@ static void* FindCampaignNamedEntity(const char* name)
     return entity && *(const void**)entity == g_rifleEntities + 0xC9680 ? entity : NULL;
 }
 
-static CampaignInterfacePrompt MissingCampaignSwitchPrompt(LONG64 now)
+static bool CampaignKeypadInFocus(const ArmVector& eye, const ArmVector& facing, const ArmVector& panel)
 {
-    if (!g_rifleEntities || CampaignPresentationIsFlat() || CampaignScriptedCamera()) return InterfaceNone;
+    const ArmVector offset = panel - eye;
+    const float distance = offset.Length();
+    // Require the keypad to be near the center of the headset view, including pitch.
+    if (!(distance >= 0.12f && distance <= 1.25f && facing.Dot(offset) >= 0.94f * distance))
+        return false;
+    const float hit = CampaignEnvironmentHit(eye, offset * ((distance + 0.15f) / distance));
+    // The keypad model need not have static collision. A wall in front of it still blocks use.
+    return hit < 0 || hit >= distance - 0.22f;
+}
+
+static bool ReportCampaignKeypad(bool available, const char* reason, const ArmVector* eye = NULL,
+    const ArmVector* panel = NULL)
+{
+    static const bool trace = strstr(GetCommandLineA(), "-vr-interface-trace") != NULL;
+    static const char* previous = NULL;
+    if (trace && previous != reason)
+    {
+        previous = reason;
+        char line[256];
+        int length = sprintf(line, "VR keypad available=%d tick=%I64u: %s",
+            available, GetTickCount64(), reason);
+        if (eye && panel)
+            length += sprintf(line + length, " eye=(%.2f,%.2f,%.2f) panel=(%.2f,%.2f,%.2f)",
+                eye->x, eye->y, eye->z, panel->x, panel->y, panel->z);
+        line[length++] = '\n';
+        AppendTextFile("vr_interface_native.txt", line, length);
+    }
+    return available;
+}
+
+static bool CampaignKeypadAvailable(LONG64 now)
+{
+    if (!g_rifleEntities || CampaignPresentationIsFlat() || CampaignScriptedCamera()) return false;
     CampaignCameraSample view = {};
     AcquireSRWLockShared(&g_campaignCameraLock);
     if (g_nextCampaignCamera) view = g_campaignCameraSamples[(g_nextCampaignCamera - 1) % 16];
     ReleaseSRWLockShared(&g_campaignCameraLock);
-    if (!InterfaceSignalFresh(view.tick, now, 160) || view.scripted || view.vehicle || view.scope) return InterfaceNone;
+    if (!InterfaceSignalFresh(view.tick, now, 160) || view.scripted || view.vehicle || view.scope) return false;
 
     const ArmVector eye(view.tracked[3], view.tracked[7], view.tracked[11]);
     // The authored switch starts the decontamination sequence without a stock HUD prompt.
     // Check this small area before looking up the two level entities.
     const ArmVector chamber(522.75f, 352.01f, 46.22f);
-    if ((chamber - eye).Dot(chamber - eye) > 2.5f*2.5f) return InterfaceNone;
+    if ((chamber - eye).Dot(chamber - eye) > 2.5f*2.5f) return false;
     const RifleEntityWorld world = (RifleEntityWorld)(g_rifleEntities + 0x7970);
     void* control = FindCampaignNamedEntity("Decon_Chamber_Switch_1");
     void* door = FindCampaignNamedEntity("decon_pressure_door");
     void* closedPosition = FindCampaignNamedEntity("decon_door_set_pos");
-    if (!control || !door || !closedPosition) return InterfaceNone;
+    if (!control || !door || !closedPosition) return ReportCampaignKeypad(false, "level entities missing");
     const float* panel = world(control);
     const float* entry = world(door);
     const float* closed = world(closedPosition);
-    if (!panel || !entry || !closed) return InterfaceNone;
+    if (!panel || !entry || !closed) return ReportCampaignKeypad(false, "level transforms missing");
     // The authored sequence moves the door entity away from its closed marker.
     const ArmVector doorTravel(entry[3] - closed[3], entry[7] - closed[7], entry[11] - closed[11]);
-    if (doorTravel.Dot(doorTravel) > 0.12f*0.12f) return InterfaceNone;
-    // The keypad's stock prompt is empty. Keep our fallback close to the doorway and facing the panel or door.
-    const ArmVector towardsPanel = ArmVector(panel[3], panel[7], panel[11]) - eye;
-    const float panelDistance = towardsPanel.Length();
-    const ArmVector towardsDoor = ArmVector(entry[3], entry[7], entry[11]) - eye;
-    const float distance = towardsDoor.Length();
+    if (doorTravel.Dot(doorTravel) > 0.12f*0.12f) return ReportCampaignKeypad(false, "door moved away from its closed marker");
     const ArmVector facing(view.tracked[1], view.tracked[5], view.tracked[9]);
-    if (distance < 0.15f || distance > 1.35f || panelDistance < 0.18f ||
-        (facing.Dot(towardsDoor) < 0.70f*distance && facing.Dot(towardsPanel) < 0.70f*panelDistance)) return InterfaceNone;
-    const float hit = CampaignEnvironmentHit(eye, towardsDoor * (1.25f));
-    return hit >= distance - 0.24f && hit <= distance + 0.12f ? InterfaceUse : InterfaceNone;
+    const ArmVector keypad(panel[3], panel[7], panel[11]);
+    const bool ready = CampaignKeypadInFocus(eye, facing, keypad);
+    return ReportCampaignKeypad(ready, ready ? "keypad in focus" : "keypad out of focus, out of reach or blocked",
+        &eye, &keypad);
 }
 
 static void AimCampaignPadlockMelee(void* mode, const float* origin, const float* direction, bool stockFlag)
@@ -2198,6 +2621,7 @@ static void StopCampaignRifle()
         g_handActionTraceSlot = NULL;
     }
     InterlockedExchange64(&g_rifleActiveAttachment, 0);
+    InterlockedExchange64(&g_campaignPropAttachment, 0);
     InterlockedExchange(&g_questBeltGrenadeActive, 0);
     if (g_rifleAttachmentSlot)
         SetCameraProbeSlot(g_rifleAttachmentSlot, (PVOID)KeepTrackedAttachmentInWorld, (PVOID)g_rifleOriginalAttachment);
@@ -2238,7 +2662,7 @@ static void StartCampaignRifle()
 
     g_rifleOriginalView = (RiflePlayerView)viewAddress;
     g_rifleOriginalAttachment = (RifleAttachmentUpdate)attachmentAddress;
-    g_rifleMutex = CreateMutexA(NULL, FALSE, "Local\\Crysis2-ArmsVehicle-RifleLock-v4");
+    g_rifleMutex = CreateMutexA(NULL, FALSE, "Local\\Crysis2-ArmsVehicle-RifleLock-v9");
     if (!g_rifleMutex) return;
     if (SetCameraProbeSlot(attachment, (PVOID)attachmentAddress, (PVOID)KeepTrackedAttachmentInWorld))
         g_rifleAttachmentSlot = attachment;
