@@ -19,6 +19,12 @@ Use the [feedback form](https://github.com/Archi3KGB/crysis2-vr/issues/new?templ
 
 Campaign testing is ongoing. See the [changelog](CHANGELOG.md) for changes and the [validation record](docs/VALIDATION.md) for what was checked.
 
+## Support the project
+
+Crysis 2 VR is free. If you enjoy the mod and would like to support its continued development, you can buy me a coffee. Contributions are entirely optional.
+
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-FFDD00?style=for-the-badge&logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/archi3)
+
 ## Source and credits
 
 `native/` is the 64-bit launcher and game integration. `bridge/` contains the OpenXR integration and VR menus. `launcher/` contains the Start menu launcher, and `installer/` contains the Windows Setup project. Setup requires a built mod payload, the redistributable Windows Desktop Runtime, and a compatible x64 Crysis 2 Mod SDK source installation for validation.
