@@ -1,5 +1,9 @@
 # Release validation
 
+## Crysis 2 VR 0.3.0
+
+The public installer manifest matches all 522 files in RC1. Testing combined Quest Link play sessions with VRLab checkpoint replays through the ending. Some replays used positioning and combat assistance. SteamVR with simulated Touch controllers passed movement and jump after the game regained desktop focus. Close the SteamVR dashboard and focus the game window if input stalls. Physical Pimax testing and a fresh installation on a separate PC remain unverified.
+
 ## Crysis 2 VR 0.2.1
 
 | Item | Result |

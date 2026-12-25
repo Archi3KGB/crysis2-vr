@@ -44,16 +44,97 @@ static volatile LONG64 g_questMeleeTick;
 static volatile LONG64 g_questVisorTick;
 static volatile LONG64 g_questGrenadeTick;
 static volatile LONG g_questBeltGrenadeActive;
+static volatile LONG64 g_questScarabBoltBlocked;
 static bool g_questTriggerHeld, g_questTriggerForVisor, g_questTriggerBlocked;
 static bool g_questVisorBeforeToggle;
 static ULONGLONG g_questVisorToggleUntil;
 
 typedef void (*InteractionHudUpdate)(void*, float);
 typedef const unsigned char* (*InteractionHudActive)(void*);
+typedef void (*InteractionHudEvent)(void*, const unsigned char*);
 static InteractionHudUpdate g_originalInteractionHudUpdate;
 static InteractionHudActive g_interactionHudActive;
 static PVOID volatile* g_interactionHudUpdateSlot;
 static void (*g_setStockPromptVisible)(void*, bool);
+static InteractionHudEvent g_originalInteractionHudEvent;
+static PVOID volatile* g_interactionHudEventSlot;
+static const unsigned char* g_questRequestRecord;
+static CampaignInterfacePrompt g_questRequestPrompt;
+static DWORD g_sceneRequestId;
+static volatile LONG64 g_sceneHudTarget;
+
+static CampaignInterfacePrompt QuestPromptForRequest(DWORD action, DWORD target, const char* key)
+{
+    enum { PickUpItem = 1, ExchangeItem = 2, UseEntity = 4 };
+    if (!target) return InterfaceNone;
+    // Pickups and exchanges select itemPickup in the stock dispatcher. The request
+    // can still carry a key from the last Use target, so classify these by action.
+    if (action == PickUpItem) return InterfacePickup;
+    if (action == ExchangeItem) return InterfaceSwap;
+    if (action != UseEntity) return InterfaceNone;
+    __try
+    {
+        // The stock Use branch shows the generic Use prompt when there is no custom key.
+        if (!key || !*key) return InterfaceUse;
+        if (!_stricmp(key, "@ui_interaction_resupply_ammo") || !_stricmp(key, "@ui_interaction_resupply_grenades")) return InterfacePickup;
+        return CampaignAuthoredUsePrompt(key);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return InterfaceNone;
+}
+
+static void UpdateQuestInteractionRequest(void* hud, const unsigned char* event)
+{
+    enum { ShowHint = 0x4F, HideHint = 0x50, WorldInteraction = 0x51 };
+    ULONG_PTR id = 0, payload = 0;
+    if (event && SafePeek(event, &id) &&
+        ((DWORD)id == WorldInteraction || (DWORD)id == ShowHint || (DWORD)id == HideHint) &&
+        SafePeek(event + 8, &payload) && payload)
+    {
+        const unsigned char* data = (const unsigned char*)payload;
+        ULONG_PTR slot = 0;
+        const unsigned char* record = (const unsigned char*)hud + 0x468;
+        if ((DWORD)id == WorldInteraction && SafePeek(data + 0x20, &slot) && !(BYTE)slot)
+        {
+            // This event writes the first world-interaction record. An empty request also clears it.
+            ULONG_PTR request = 0, target = 0, action = 0, key = 0;
+            if (SafePeek(data + 0x10, &request) && request)
+            {
+                const unsigned char* info = (const unsigned char*)request;
+                SafePeek(info + 0x98, &target);
+                SafePeek(info + 0xA0, &action);
+                SafePeek(info + 0x10, &key);
+            }
+            const CampaignInterfacePrompt prompt = QuestPromptForRequest((DWORD)action, (DWORD)target, (const char*)key);
+            static const bool trace = strstr(GetCommandLineA(), "-vr-interface-trace") != NULL;
+            static DWORD lastTarget, lastAction;
+            if (trace && (action || lastAction) &&
+                ((DWORD)target != lastTarget || (DWORD)action != lastAction || prompt != g_questRequestPrompt))
+            {
+                lastTarget = (DWORD)target;
+                lastAction = (DWORD)action;
+                char identifier[72] = {}, line[235];
+                __try { if (key) strncpy(identifier, (const char*)key, sizeof(identifier) - 1); }
+                __except (EXCEPTION_EXECUTE_HANDLER) { identifier[0] = 0; }
+                const int count = sprintf(line, "VR world interaction request action=%u target=%08x key=%s resolved=%u tick=%I64u\n",
+                    lastAction, lastTarget, identifier, (unsigned int)prompt, GetTickCount64());
+                AppendTextFile("vr_interface_native.txt", line, count);
+            }
+            g_questRequestRecord = record;
+            g_questRequestPrompt = prompt;
+            g_sceneRequestId = (DWORD)target;
+        }
+        else if (((DWORD)id == ShowHint || (DWORD)id == HideHint) &&
+            SafePeek(data + 0x10, &slot) && (DWORD)slot == 1 && g_questRequestRecord == record)
+        {
+            // An authored event can replace or dismiss the same stock record.
+            g_questRequestRecord = NULL;
+            g_sceneRequestId = 0;
+            g_questRequestPrompt = InterfaceNone;
+        }
+    }
+    g_originalInteractionHudEvent(hud, event);
+}
 
 static void UpdateQuestInteractionPrompt(void* hud, float frameTime)
 {
@@ -63,8 +144,12 @@ static void UpdateQuestInteractionPrompt(void* hud, float frameTime)
     ULONG_PTR flags = 0;
     if (record) SafePeek(record + 0x3E0, &flags);
     const LONG64 now = GetTickCount64();
+    const CampaignInterfacePrompt requested = record && record == g_questRequestRecord && !(WORD)flags
+        ? g_questRequestPrompt : InterfaceNone;
+    InterlockedExchange64(&g_sceneHudTarget,record && record==g_questRequestRecord && !(WORD)flags &&
+        g_sceneRequestId ? ((LONG64)(DWORD)now<<32)|g_sceneRequestId : 0);
     ULONG_PTR visible = 0;
-    if (PublishCampaignPrompt(record, (WORD)flags, now) && g_setStockPromptVisible &&
+    if (PublishCampaignPrompt(record, (WORD)flags, now, requested) && g_setStockPromptVisible &&
         SafePeek((unsigned char*)hud + 0x1B54, &visible) && (BYTE)visible)
         g_setStockPromptVisible(hud, false);
 }
@@ -87,6 +172,14 @@ static void StartQuestInteractionPrompt()
     if (SetCameraProbeSlot(slot, (PVOID)g_originalInteractionHudUpdate, (PVOID)UpdateQuestInteractionPrompt))
     {
         g_interactionHudUpdateSlot = slot;
+        static const unsigned char eventCode[] = {0x48,0x83,0xEC,0x58,0x8B,0x02,0x4C,0x8B,0xD1,0x83,0xC0,0xF0};
+        if (!memcmp(game + 0x335D00, eventCode, sizeof(eventCode)))
+        {
+            PVOID volatile* eventSlot = (PVOID volatile*)(game + 0x835920);
+            g_originalInteractionHudEvent = (InteractionHudEvent)(game + 0x335D00);
+            if (SetCameraProbeSlot(eventSlot, (PVOID)g_originalInteractionHudEvent, (PVOID)UpdateQuestInteractionRequest))
+                g_interactionHudEventSlot = eventSlot;
+        }
         static const unsigned char showCode[] = {0x48,0x89,0x5C,0x24,0x08,0x57,0x48,0x83,0xEC,0x20};
         if (!memcmp(game + 0x32FAA0, showCode, sizeof(showCode)))
         {
@@ -110,7 +203,7 @@ static DWORD CampaignSequencePromptButtons(CampaignInterfacePrompt prompt, bool 
 {
     switch (prompt)
     {
-        case InterfaceUse: case InterfacePickup: case InterfaceSwap: case InterfaceGrab:
+        case InterfaceReleaseSwarmer: case InterfaceUse: case InterfacePickup: case InterfaceSwap: case InterfaceGrab:
         case InterfaceHoldDoor: case InterfaceOpenDoor: case InterfaceOpenGate:
         case InterfaceFindAmmo: case InterfaceReloadCheckpoint: case InterfaceEnterVehicle: return g_questFreeGripMask;
         case InterfacePowerKick: case InterfacePadlock: case InterfaceSpecial: return 0x0080u;
@@ -128,7 +221,7 @@ static DWORD CampaignSequencePromptButtons(CampaignInterfacePrompt prompt, bool 
         case InterfaceArmor: return 0x0100u;
         case InterfaceCloak: return 0x0200u;
         case InterfaceSuitModules: return 0x0020u;
-        case InterfaceNanovision: return 0x0002u;
+        case InterfaceVisionOff: case InterfaceNanovision: return 0x0002u;
         case InterfaceWeaponSetup: return g_questWeaponMenuMask;
         case InterfaceExplosives: return 0x0008u;
         default: return 0;
@@ -154,6 +247,8 @@ static void RouteCampaignTrigger(DWORD buttons, MovementGamepad& pad, CampaignIn
     else if (visor != g_questTriggerForVisor) g_questTriggerBlocked = true;
     if (held && (now < g_questVisorToggleUntil ||
         InterlockedCompareExchange(&g_questBeltGrenadeActive, 0, 0))) g_questTriggerBlocked = true;
+    const ULONGLONG bolt = (ULONGLONG)InterlockedCompareExchange64(&g_questScarabBoltBlocked, 0, 0);
+    if (held && !visor && bolt && now - bolt <= 180) g_questTriggerBlocked = true;
     const bool began = held && !g_questTriggerHeld;
     g_questTriggerHeld = held;
     if (!held || g_questTriggerBlocked) return;
@@ -177,6 +272,27 @@ static bool QuestZoomRecentlyHeld()
 }
 static volatile LONG g_movementStateLogged, g_movementCapsLogged, g_movementPacketLogged;
 
+static volatile LONG swimElevation;
+static volatile LONG64 s_uprightTick;
+struct PitchRecovery {
+    ULONGLONG since, last, start;
+    bool active, expired;
+    SHORT Update(bool allowed, float up, ULONGLONG now){
+        if(!allowed || !last || now-last>160){since=start=0;active=expired=false;}
+        last=now;
+        if(!allowed)return 0;
+        if(fabs(up)<.14f){since=start=0;active=expired=false;return 0;}
+        if(expired)return 0;
+        if(!active){
+            if(fabs(up)<.94f){since=0;return 0;}
+            if(!since)since=now;
+            if(now-since<480)return 0;
+            active=true;start=now;
+        }
+        if(now-start>3200){expired=true;active=false;return 0;}
+        return (SHORT)((up>0?-1:1)*32767.f*min(.96f,.50f+.68f*fabs(up)));
+    }
+};
 static void ReadQuestStick(SHORT& x, SHORT& y, SHORT& turn, DWORD& buttons, SHORT& pitch, DWORD& seat,
     CampaignInterfacePrompt& sequencePrompt)
 {
@@ -220,13 +336,18 @@ static void ReadQuestStick(SHORT& x, SHORT& y, SHORT& turn, DWORD& buttons, SHOR
     seat = packet.seat;
     buttons = packet.buttons & (g_questButtonMask | g_questFireMask | g_questZoomMask | g_questWeaponMenuMask |
         g_questGrenadeMask | g_questFreeGripMask | g_questGrabThrowMask);
-    if (CampaignKeepsTrackedSequencePose() && (seat & 8u) == 0)
+    if ((CampaignKeepsTrackedSequencePose() || (CurrentCampaignPrompt(sampled)>=InterfacePullLeft && CurrentCampaignPrompt(sampled)<=InterfaceStrike)) && (seat & 8u) == 0)
     {
         x = y = turn = pitch = 0;
         sequencePrompt = CurrentCampaignPrompt(sampled);
         const DWORD allowed = CampaignSuitModulesMenuActive(sampled)
             ? 0x0020u : CampaignSequencePromptButtons(sequencePrompt, QuestVisorActive(sampled));
         buttons &= 0x0010u | allowed;
+        if(sequencePrompt>=InterfacePullLeft && sequencePrompt<=InterfaceRise && !CampaignSuitModulesMenuActive(sampled))
+            buttons |= packet.buttons & 0x400000u;
+        if(sequencePrompt>=InterfaceRevive && sequencePrompt<=InterfaceStrike &&
+           (packet.buttons>>24)==(DWORD)sequencePrompt && !CampaignSuitModulesMenuActive(sampled))
+            buttons |= packet.buttons & 0x400000u;
     }
     g_questPadConnected = true;
     if (InterlockedCompareExchange(&g_movementPacketLogged, 1, 0) == 0)
@@ -266,7 +387,14 @@ static DWORD WINAPI ReadCampaignGamepad(DWORD user, MovementState* state)
                     state->pad.leftY = y;
                     state->pad.buttons |= (WORD)(buttons & g_questButtonMask);
                 }
-                else RouteCampaignVehiclePad(state->pad, nativeSeat, x, y, turn, pitch, buttons);
+                else {
+                    if(nativeSeat==CampaignGunner && IsGarageTurret()){
+                        const ULONGLONG snap=InterlockedCompareExchange64(&garageAim,0,0);
+                        const bool valid=snap && (DWORD)GetTickCount64()-(DWORD)(snap>>32)<130;
+                        turn=valid?(SHORT)snap:0;pitch=valid?(SHORT)(snap>>16):0;
+                    }
+                    RouteCampaignVehiclePad(state->pad, nativeSeat, x, y, turn, pitch, buttons);
+                }
             }
             // In a seat transition the last input for the old context is discarded.
             if (memcmp(&state->pad, &g_previousGamepad, sizeof(MovementGamepad)) != 0)
@@ -287,6 +415,34 @@ static DWORD WINAPI ReadCampaignGamepad(DWORD user, MovementState* state)
         }
         const bool rotating = turn != 0;
         if (rotating) state->pad.rightX = turn;
+        // Drive the stock swimmer using its own view pitch. Keep the VR eyes independent.
+        static ULONGLONG settleUntil;
+        ULONGLONG swimNow=GetTickCount64();
+        const bool guidedPitch=pitch && !seat && (g_lastMovementPacket.buttons>>24)==0x80 &&
+            !(buttons&0x10) && !CampaignKeepsTrackedSequencePose();
+        if(guidedPitch)settleUntil=0;
+        else if(pitch && active)settleUntil=swimNow+750;
+        // High byte 0x80 is an eligibility hint, never a pad control or scene action.
+        static PitchRecovery recovery={};
+        const ULONGLONG poseTick=InterlockedCompareExchange64(&s_uprightTick,0,0);
+        bool dry=poseTick && swimNow>=poseTick && swimNow-poseTick<120 && !seat && !pitch &&
+            swimNow>=settleUntil && g_lastMovementPacket.tick && swimNow-g_lastMovementPacket.tick<150 &&
+            (g_lastMovementPacket.buttons>>24)==0x80 && !(buttons&0x10) && !state->pad.rightY;
+        float up=InterlockedCompareExchange(&swimElevation,0,0)*.0001f;
+        bool wasActive=recovery.active;
+        SHORT restore=recovery.Update(dry,up,swimNow);
+        if(restore)state->pad.rightY=restore;
+        if(wasActive!=recovery.active){
+            char msg[120];AppendTextFile("quest_movement.txt",msg,sprintf(msg,"Body level tick=%I64u active=%d elevation=%.3f expired=%d\n",swimNow,(int)recovery.active,up,(int)recovery.expired));
+        }
+        if(guidedPitch && g_lastMovementPacket.tick && swimNow-g_lastMovementPacket.tick<150){
+            // A stationary player can aim the Swarmer vertically without moving the eyes.
+            const float diff=pitch/32767.f-up;
+            if(fabs(diff)>.035f)state->pad.rightY=(SHORT)(32767.f*(diff<0?-1.f:1.f)*min(.96f,.48f+fabs(diff)*1.4f));
+        } else if(swimNow<settleUntil && g_lastMovementPacket.tick && swimNow-g_lastMovementPacket.tick<180 && !CampaignKeepsTrackedSequencePose()){
+            float diff=pitch/32767.f-InterlockedCompareExchange(&swimElevation,0,0)*.0001f;
+            if(fabs(diff)>.055f)state->pad.rightY=(SHORT)(32767.f*(diff<0?-1.f:1.f)*min(.95f,.30f+fabs(diff)*1.15f));
+        }
         if ((buttons & 0x0080) && !(g_previousButtons & 0x0080))
             InterlockedExchange64(&g_questMeleeTick, (LONG64)GetTickCount64());
         WORD questButtons = (WORD)(buttons & g_questButtonMask);
@@ -329,6 +485,19 @@ static DWORD WINAPI ReadCampaignGamepad(DWORD user, MovementState* state)
             }
             else
                 InterlockedCompareExchange64(&g_questFireModeDue, 0, fireModeDue);
+        }
+        if(buttons & 0x400000u){
+            switch(sequencePrompt){
+                case InterfacePullLeft: state->pad.leftTrigger=255;break;
+                case InterfacePullRight: state->pad.rightTrigger=255;break;
+                case InterfaceHang: state->pad.buttons|=0x4000;break;
+                case InterfaceHaul: case InterfaceCrawlForward: state->pad.leftY=32767;break;
+                case InterfaceAdvance: state->pad.leftY=32767;break;
+                case InterfaceSceneThrow: state->pad.rightTrigger=255;break;
+                case InterfaceStrike: state->pad.buttons|=0x0080;break;
+                case InterfaceInject: state->pad.buttons|=0x4000;break;
+                case InterfaceRevive: case InterfaceRise: state->pad.buttons|=0x1000;break;
+            }
         }
         if (memcmp(&state->pad, &g_previousGamepad, sizeof(MovementGamepad)) != 0)
         {
@@ -415,6 +584,13 @@ static void StopQuestMovement()
         SetCameraProbeSlot(g_interactionHudUpdateSlot, (PVOID)UpdateQuestInteractionPrompt, (PVOID)g_originalInteractionHudUpdate);
         g_interactionHudUpdateSlot = NULL;
     }
+    if (g_interactionHudEventSlot)
+    {
+        SetCameraProbeSlot(g_interactionHudEventSlot, (PVOID)UpdateQuestInteractionRequest, (PVOID)g_originalInteractionHudEvent);
+        g_interactionHudEventSlot = NULL;
+        g_questRequestRecord = NULL;
+        g_questRequestPrompt = InterfaceNone;
+    }
     SetCameraProbeSlot(g_movementStateSlot, (PVOID)ReadCampaignGamepad, (PVOID)g_originalMovementState);
     SetCameraProbeSlot(g_movementCapsSlot, (PVOID)ReadCampaignPadCaps, (PVOID)g_originalMovementCaps);
     AcquireSRWLockExclusive(&g_movementLock);
@@ -425,3 +601,4 @@ static void StopQuestMovement()
     g_movementMap = g_movementMutex = NULL;
     ReleaseSRWLockExclusive(&g_movementLock);
 }
+

@@ -122,7 +122,15 @@ static const struct WeaponGripEntry
         ArmJoint(ArmRotation(ArmVector(0.67308f, 0.32450f, 0.47711f), 0.46263f),
             ArmVector(-0.04356f, 0.15931f, -0.07784f)),
         WeaponSupportForegrip}},
+    // Swarmer FP: rear grip_right socket and unfolded handle_left palm center.
+    {"Swarmer", {
+        ArmJoint(ArmRotation(ArmVector(-0.03869f, -0.05983f, 0.40141f), 0.91312f),
+            ArmVector(0.10336f, -0.46590f, 0.00688f)),
+        ArmJoint(ArmRotation(ArmVector(0.89046f, 0.33913f, 0.24587f), -0.17782f),
+            ArmVector(-0.1794f, 0.0798f, 0.0507f)),
+        WeaponSupportForegrip}},
     {"JAW", {
+
         ArmJoint(ArmRotation(ArmVector(0.01544f, -0.03519f, 0.56434f), 0.82465f),
             ArmVector(0.03329f, -0.08838f, -0.11082f)),
         ArmJoint(ArmRotation(ArmVector(0.91941f, 0.38396f, 0.08410f), -0.01372f),
@@ -141,6 +149,7 @@ static const WeaponGrip& CampaignWeaponGrip(const char* itemClass)
     // Cell variants share the same grip geometry as their campaign models.
     if (!_strnicmp(itemClass, "Cell", 4)) itemClass += 4;
     if (!_stricmp(itemClass, "Grendel")) return g_grendelGrip;
+
     for (unsigned int i = 0; i < sizeof(g_weaponGrips)/sizeof(g_weaponGrips[0]); ++i)
         if (!_stricmp(itemClass, g_weaponGrips[i].itemClass)) return g_weaponGrips[i].grip;
 
@@ -167,6 +176,7 @@ static const struct WeaponSupportCurl
     {"Mk60", {{0.40f, 0.05f, 0.40f}, {0.60f, 0.30f, 0.45f}, {0.85f, 0.70f, -0.30f}, {0.80f, 0.80f, 0.95f}}},
     {"mike", {{-0.20f, -0.20f, -0.20f}, {-0.20f, -0.20f, -0.20f}, {-0.20f, -0.20f, -0.20f}, {-0.20f, -0.20f, 0.30f}}},
     {"LTag", {{-0.30f, -0.30f, -0.30f}, {-0.30f, -0.30f, -0.30f}, {-0.05f, -0.30f, -0.30f}, {0.10f, -0.30f, 0.10f}}},
+    {"Swarmer", {{0.72f, 0.55f, 0.32f}, {0.86f, 0.63f, 0.42f}, {0.9f, 0.67f, 0.45f}, {0.92f, 0.68f, 0.48f}}},
     {"JAW", {{0.95f, 0.25f, 0.60f}, {0.95f, 0.40f, 0.25f}, {0.95f, 0.25f, 0.75f}, {0.75f, 0.75f, 0.65f}}}
 };
 

@@ -1,3 +1,4 @@
+static bool PredictCampaignSurface(ArmVector& startPoint, ArmVector& endPoint, bool& found);
 static float g_campaignScopeApertureTangent;
 static ULONGLONG g_campaignScopeApertureTick;
 
@@ -40,7 +41,29 @@ static void PublishCampaignScopePlacement(const float* base, float scale, ULONGL
         -toLens.Dot(ArmVector(world[1], world[5], world[9])));
     if (!(offset.Dot(offset) <= 0.25f)) return;
 
-    if (optic != 3)
+    ArmVector target;
+    if (optic == 3)
+    {
+        // Query once for both eyes, outside the shared pose lock. A clear ray ends
+        // at the game query limit. An invalid sample never reuses a previous hit.
+        ArmVector start, point;
+        bool found = false;
+        if (PredictCampaignSurface(start, point, found))
+        {
+            const ArmVector delta = point - (palm + toLens);
+            target = ArmVector(delta.Dot(ArmVector(world[0],world[4],world[8])),
+                               delta.Dot(ArmVector(world[2],world[6],world[10])),
+                              -delta.Dot(ArmVector(world[1],world[5],world[9])));
+            if (CampaignWeaponAuditEnabled())
+            {
+                char line[320];
+                AppendTextFile("weapon-audit.log", line, sprintf(line,
+                    "Reflex sample %I64u item=%u found=%d start=%.5f,%.5f,%.5f point=%.5f,%.5f,%.5f local=%.6f,%.6f,%.6f\n",
+                    now, lastItem, found, start.x,start.y,start.z,point.x,point.y,point.z,target.x,target.y,target.z));
+            }
+        }
+    }
+    else
     {
         const ArmVector head = ArmWorldPoint(base, ArmVector(g_riflePose.head[0], g_riflePose.head[1], g_riflePose.head[2]));
         const ArmVector eyeToGlass = palm + toLens - head;
@@ -54,6 +77,9 @@ static void PublishCampaignScopePlacement(const float* base, float scale, ULONGL
     if (!g_rifleMutex || WaitForSingleObject(g_rifleMutex, 0) != WAIT_OBJECT_0) return;
     g_rifleData->opticTick = now;
     g_rifleData->opticKind = optic;
+    const float viewScale = optic==3 && g_eyePairZoomScale>0 && g_eyePairZoomScale<=1 ? g_eyePairZoomScale : 1.f;
+    memcpy(&g_rifleData->reflexReserved,&viewScale,sizeof(viewScale));
+    memcpy(g_rifleData->reflexTarget, &target, sizeof(g_rifleData->reflexTarget));
     g_rifleData->opticDiameter = diameter;
     memcpy(g_rifleData->opticOffset, &offset, sizeof(g_rifleData->opticOffset));
     ReleaseMutex(g_rifleMutex);

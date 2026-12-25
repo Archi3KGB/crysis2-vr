@@ -4,7 +4,7 @@ param(
     [Parameter(Mandatory)][string] $ReleaseRoot,
     [Parameter(Mandatory)][string] $GameSource,
     [Parameter(Mandatory)][string] $OutputDirectory,
-    [ValidatePattern('^[\w.-]+$')][string] $OutputName = 'Crysis2VR-0.2.1-Setup',
+    [ValidatePattern('^[\w.-]+$')][string] $OutputName = 'Crysis2VR-0.3.0-Setup',
     [switch] $DisposableInstall
 )
 
@@ -38,6 +38,8 @@ foreach ($group in $groups) {
     }
 }
 Add-File (Join-Path $ReleaseRoot 'payload\Crysis2VR-Campaign.exe') 'game\Bin64\Crysis2VR-Campaign.exe'
+$optionalDlss=Join-Path $ReleaseRoot 'payload\nvngx_dlss.dll'
+if(Test-Path -LiteralPath $optionalDlss){Add-File $optionalDlss 'game\Bin64\nvngx_dlss.dll'}
 foreach ($name in 'Play-Crysis2VR.dll', 'Play-Crysis2VR.deps.json', 'Play-Crysis2VR.runtimeconfig.json') {
     Add-File (Join-Path $ReleaseRoot $name) $name
 }

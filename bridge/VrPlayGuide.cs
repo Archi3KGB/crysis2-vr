@@ -40,12 +40,12 @@ internal static unsafe partial class Program
                     "Hold the foregrip, bring the scope to your eye and squeeze Left Trigger. Move away from the scope to return to the normal view.",
                     "Возьмитесь за цевьё, поднесите прицел к глазу и нажмите левый курок. Отведите оружие, чтобы вернуться к обычному виду.")),
             new("Nanosuit and modules", "Нанокостюм и модули",
-                new("Open the suit selector", "Выбор режима костюма",
-                    "Touch the left thumb rest, wave your left hand toward a choice, then lift your thumb to confirm.",
-                    "Коснитесь площадки слева, взмахните левой рукой к значку и уберите большой палец."),
-                new("Choose a mode", "Выбор режима",
-                    "Wave left for Armor, down-right for Cloak, or up for Modules. Without a thumb rest, hold the sprint button while stopped ({Sprint}).",
-                    "Влево — броня, вниз-вправо — маскировка, вверх — модули. Без сенсора на месте удерживайте кнопку бега ({Sprint})."),
+                new("Armor and Cloak", "Броня и маскировка",
+                    "Double-tap the left thumb rest for Armor or the right for Cloak. Repeat to switch the mode off.",
+                    "Дважды коснитесь площадки слева для брони, справа для маскировки. Повторите для отключения."),
+                new("Open Modules", "Открыть модули",
+                    "Double-click the left stick to open Modules directly. A single click while moving still controls sprint by default.",
+                    "Дважды нажмите левый стик для модулей. Одно нажатие на ходу по умолчанию включает бег."),
                 new("Buy and change modules", "Покупка и смена модулей",
                     "Collect Nano Catalyst. Point with the left hand and squeeze Left Trigger, or tap a module to buy or equip it.",
                     "Собирайте нанокатализатор. Наведите левую руку и нажмите левый курок или коснитесь модуля."),
@@ -62,9 +62,9 @@ internal static unsafe partial class Program
                 new("Grab and throw a grenade", "Захват и бросок гранаты",
                     "With grenades in stock, squeeze Left Grip at your left hip. Swing your hand and release the grip to throw.",
                     "Если есть гранаты, сожмите левый хват у левого бедра. Взмахните рукой и отпустите хват для броска."),
-                new("Visor and Nanovision", "Визор и нановидение",
-                    "Visor — {Visor}. Left Trigger zooms and Right Trigger tags. Squeeze Left Grip near your left temple for Nanovision.",
-                    "Визор — {Visor}. Левый курок — зум, правый — метка. Для нановидения сожмите хват у левого виска."),
+                new("Visor and Nanovision", "Визор и нанозрение",
+                    "Visor — {Visor}. Left Trigger zooms and Right Trigger tags. Press Left Trigger at your left temple to toggle Nanovision.",
+                    "Визор — {Visor}. Левый курок — зум, правый — метка. Чтобы переключить нанозрение, нажмите левый курок у левого виска."),
                 new("Melee", "Ближний бой",
                     "Swing a free fist to punch. Follow the prompt for kicks, heavy objects and contextual actions.",
                     "Для удара взмахните свободным кулаком. Для пинков и действий с предметами следуйте подсказкам.")),
@@ -108,10 +108,6 @@ internal static unsafe partial class Program
                     explanation = VrText(language,
                         "Use the right stick to move and the left stick to turn. Look around naturally with your head.",
                         "Правый стик — ходьба, левый — поворот. Для обзора поворачивайте голову.");
-                if (page == 2 && i == 0 && profile.SuitUsesRightHand)
-                    explanation = VrText(language,
-                        "Touch the left thumb rest, wave your right hand toward a choice, then lift your thumb to confirm.",
-                        "Коснитесь площадки слева, взмахните правой рукой к значку и уберите большой палец.");
                 surface.Text(russian ? tip.RussianTitle : tip.Title, new(301, y, 780, 34));
                 surface.Paragraph(ShowBindings(explanation, profile.Controls, russian), new(301, y + 37, 780, 62));
             }

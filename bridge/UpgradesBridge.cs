@@ -3,7 +3,7 @@ using System.Text;
 
 internal static unsafe partial class Program
 {
-    private sealed record UpgradeRow(int Slot, int Price, uint Flags, string Id, string Label)
+    private sealed record UpgradeRow(int Slot, int Price, uint Flags, string Id, string Label, string Info="")
     {
         public bool Owned => (Flags & 1) != 0;
         public bool Unlocked => (Flags & 2) != 0;
@@ -11,7 +11,7 @@ internal static unsafe partial class Program
     }
 
     private sealed record UpgradeSnapshot(long Session, uint Revision, int Catalyst, int Purchases, int Progress, UpgradeRow[] Rows,
-        bool IsWeapon = false)
+        bool IsWeapon = false, string Model = "", string Overview = "", int[] Ratings = null)
     {
         public bool CanBuy(UpgradeRow row) => !IsWeapon && !row.Owned && row.Unlocked && Purchases > 0 && Catalyst >= row.Price;
     }
@@ -20,7 +20,7 @@ internal static unsafe partial class Program
 
     private sealed class UpgradesBridge : IDisposable
     {
-        private const string MapName = @"Local\Crysis2-XR-Upgrades-v1";
+        private bool artRead; private const string MapName = @"Local\Crysis2-XR-Upgrades-v1";
         private const string MutexName = @"Local\Crysis2-XR-UpgradesLock-v1";
         private const int SnapshotSize = 2536, RequestSize = 48, RowSize = 156;
         private readonly Mutex gate = new(false, MutexName);
@@ -40,7 +40,7 @@ internal static unsafe partial class Program
                 try
                 {
                     map = MemoryMappedFile.OpenExisting(MapName, MemoryMappedFileRights.ReadWrite);
-                    view = map.CreateViewAccessor(0, SnapshotSize + RequestSize);
+                    view = map.CreateViewAccessor(0, 0);
                 }
                 catch (IOException)
                 {
@@ -81,8 +81,37 @@ internal static unsafe partial class Program
                 int progress = view.ReadInt32(32);
                 if ((progress != -1 && rows.GroupBy(row => row.Slot).Any(group => group.Count() > 3)) ||
                     rows.Select(row => row.Id).Distinct(StringComparer.Ordinal).Count() != count) return null;
+                string model="", overview="";
+                int[] ratings=null;
+                if(progress==-1)
+                {
+                    // Stock Flash often omits mountedAttachment for the default sight.
+                    bool alternate=rows.Any(r=>r.Slot==0 && r.Equipped && (r.Flags&8)==0);
+                    for(int i=0;i<count;i++)
+                        if(rows[i].Slot==0 && (rows[i].Flags&8)!=0)
+                            rows[i]=rows[i] with { Flags=alternate ? rows[i].Flags&~4u : rows[i].Flags|4u };
+                    const int readout=SnapshotSize+RequestSize;
+                    if(view.Capacity>=readout+600 && view.ReadUInt32(readout+596)==31){
+                        var bytes=new byte[576]; view.ReadArray(readout,bytes,0,bytes.Length);
+                        model=ReadString(bytes.AsSpan(0,64)); overview=ReadString(bytes.AsSpan(64));
+                        ratings=new int[5]; view.ReadArray(readout+576,ratings,0,5);
+                    }
+                }
+                else if(view.Capacity>=11376){
+                    if(view.Capacity>=76916 && !artRead && view.ReadInt32(11376)==49891){
+                        var library=new byte[49891];
+                        view.ReadArray(11380,library,0,library.Length);
+                        UpgradesOverlay.ModuleArt.Load(library);
+                        artRead=true;
+                    }
+                    var buf=new byte[512];
+                    for(int i=0;i<count;i++){
+                        view.ReadArray(3184+512*i,buf,0,512);
+                        rows[i]=rows[i] with {Info=ReadString(buf)};
+                    }
+                }
                 cache = new UpgradeSnapshot(session, revision, view.ReadInt32(24), view.ReadInt32(28),
-                    Math.Clamp(progress, 0, 100), rows, progress == -1);
+                    Math.Clamp(progress, 0, 100), rows, progress == -1, model, overview, ratings);
                 return cache;
             }
             finally { gate.ReleaseMutex(); }
@@ -165,3 +194,4 @@ internal static unsafe partial class Program
         }
     }
 }
+

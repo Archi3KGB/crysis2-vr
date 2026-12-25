@@ -37,6 +37,11 @@ internal static unsafe partial class Program
             targetHeight = Math.Max(targetHeight, Math.Min(views[i].Height * scale, views[i].MaxHeight) / visibleHeight);
         }
 
+        // Minimum campaign size. CryEngine widens small images to 512 on its own.
+        // Keep the aspect ratio and tell AA and both views the same actual dimensions.
+        double minimum = Math.Max(1.0, Math.Max(512.0/targetWidth,384.0/targetHeight));
+        targetWidth *= minimum;
+        targetHeight *= minimum;
         // Both eyes use one target size. Restrict it to the smaller per-view limits
         // and the packed swapchain size, preserving angular density proportions.
         double limit = Math.Min(1.0, Math.Min(
@@ -50,7 +55,7 @@ internal static unsafe partial class Program
         // Some runtimes advertise odd maxima. An even packed target must round down at the limit.
         width = Math.Min(width, (int)Math.Min(views[0].MaxWidth, views[1].MaxWidth) / 2 * 2);
         height = Math.Min(height, (int)Math.Min(views[0].MaxHeight, views[1].MaxHeight) / 2 * 2);
-        if (width < 2 || height < 2)
+        if (width < 512 || height < 384)
             throw new InvalidOperationException("OpenXR reported unusable render dimensions.");
         return new(width, height);
     }
@@ -67,6 +72,10 @@ internal static unsafe partial class Program
         if (FitRendererTarget(views, eyes, 100, 8192, 4096) != new RendererTarget(1852, 2056))
             throw new InvalidOperationException("Symmetric optics modified the recommended dimensions.");
 
+        for(int i=0;i<2;i++) views[i].Width=views[i].Height=480;
+        if(FitRendererTarget(views,eyes,90,4096,4096)!=new RendererTarget(512,512))
+            throw new InvalidOperationException("Campaign target below CryEngine minimum.");
+        for(int i=0;i<2;i++){views[i].Width=1852;views[i].Height=2056;}
         RenderLab.SetQuestFieldOfView(eyes);
         var asymmetric = FitRendererTarget(views, eyes, 100, 8192, 4096);
         if (asymmetric.Width <= 1852 || asymmetric.Height <= 2056)

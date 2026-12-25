@@ -58,6 +58,18 @@ internal static unsafe partial class Program
                 packet[i + 12] = data.Left; packet[i + 13] = data.Right;
                 packet[i + 14] = data.Down; packet[i + 15] = data.Up;
             }
+            Key = System.Diagnostics.Stopwatch.GetTimestamp();
+            if (DeferForHands && frameRequest != null) { pending=true; return true; }
+            return CommitEyes();
+        }
+        public bool DeferForHands;
+        private bool pending;
+        public void FlushEyes(){
+            if (!pending) return;
+            pending=false;
+            CommitEyes();
+        }
+        private bool CommitEyes(){
             try { if (!mutex.WaitOne(0)) return false; }
             catch (AbandonedMutexException) { }
             try
@@ -65,7 +77,7 @@ internal static unsafe partial class Program
                 view.WriteArray(16, packet, 0, packet.Length);
                 view.Write(144, RoomTurnCameraYaw.GetValueOrDefault());
                 view.Write(148, RoomTurnCameraYaw.HasValue ? 1u : 0u);
-                Key = System.Diagnostics.Stopwatch.GetTimestamp();
+                
                 view.Write(8, Key);
                 view.Write(0, Environment.TickCount64);
             }
@@ -183,4 +195,5 @@ internal static unsafe partial class Program
         }
     }
 }
+
 

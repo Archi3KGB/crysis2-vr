@@ -1,5 +1,37 @@
 # Changelog
 
+## v0.3.0 · December 25, 2026
+
+### Your Nanosuit
+
+- The adjustable forearm HUD puts a hexagonal radar, directional contacts, ammo, and suit energy on your arm. Armor and Cloak each have their own visual effect.
+- Once unlocked, double-tap the left thumb rest for Armor or the right for Cloak. Double-click the left stick to open Modules. Press Left Trigger at your left temple for Nanovision.
+- The attachment menu now shows weapon stats, and the Modules menu shows descriptions. Holographic sights have a brighter dot aligned with the game's predicted impact point.
+
+### Campaign and controls
+
+- Use arm strokes to swim and look up or down to change depth. Alternate hands to climb or crawl during scripted sequences. Grenade throws now follow your hand motion.
+- Navigate startup and return to the main menu in VR. Checkpoint thumbnails make it easier to pick up where you left off.
+- Animated prompts and updated Left Grip interactions cover the submarine hatch, doors, pickups, resupply crates, elevators, and terminals. An optional keyboard fallback is available for stubborn interactions.
+- Restored Nanosuit boot and DNA integration overlays, improved first-person cutscene framing, and fixed issues with mounted weapons, vehicle turrets, the Swarmer, and the Warehouse to Downtown transition.
+
+### Graphics
+
+Choose SMAA, NVIDIA DLAA, or DLSS on supported hardware. This release also updates stereo rendering and adds experimental Pimax support. If distant moving characters look soft with DLAA or DLSS, try SMAA.
+
+### Two optional experiments
+
+Both start **off** under **VR Settings → Experimental**. You can enable either one independently.
+
+- **Independent Hands** lets you hold different props in each hand and pass supported objects between hands.
+- **Manual Weapons** adds manual reloads for the SCARAB, SCAR, CELL SCAR, Feline, CELL Feline, and Grendel. DSG-1 and sidearm support is partial.
+
+### Special thanks
+
+Thank you, **Martysl1 (Martin)**, for your Advanced AA work, including DLAA and DLSS with separate image history for each eye, stereo rendering corrections, and contributions to experimental Pimax support. Your work made a big difference to this update.
+
+Thanks to everyone who played through the campaign, shared logs, and pointed out exactly where you got stuck. Please keep the [feedback](https://github.com/Archi3KGB/crysis2-vr/issues/new?template=preview-feedback.yml) coming!
+
 ## v0.2.1 · December 12, 2026
 
 ### Controls and interactions

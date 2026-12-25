@@ -1,3 +1,10 @@
+extern "C" void VisorPair(void*,UINT,UINT,UINT);
+extern "C" bool AAReady(UINT,UINT); extern "C" void AADelivered();
+#ifdef SUNLAB
+extern "C" void Final136(void*,void*,void*);
+#endif
+extern "C" void AAFrameSent(LONG64,ULONGLONG,UINT,UINT);
+extern "C" bool AAUpscaled(UINT*,UINT*); extern "C" bool AAPublish(void*,void*,void*);
 #include "PreparedSceneDepth.h"
 #include "PreparedHdrExposure.h"
 
@@ -86,6 +93,9 @@ static void PublishSharedSceneFrame(void* chain, bool world, LONG64 key, ULONGLO
 
     StereoTextureDesc desc;
     ((TextureGetDesc)(*(void***)backbuffer)[10])(backbuffer, &desc);
+    if(world && g_stereoFrameContext && !AAReady(desc.width,desc.height)){ReleaseStereoObject(backbuffer);return;}
+    const StereoTextureDesc nativeDesc=desc;
+    const bool upscaled=world && desc.format==28 && AAUpscaled(&desc.width,&desc.height);
     if (g_stereoFrameInfo && (g_stereoFrameInfo->width != desc.width*2 ||
         g_stereoFrameInfo->height != desc.height || g_stereoFrameInfo->format != desc.format))
     {
@@ -97,9 +107,14 @@ static void PublishSharedSceneFrame(void* chain, bool world, LONG64 key, ULONGLO
         g_stereoFrameAttempted = true;
         StereoTextureDesc packed = desc;
         packed.width *= 2;
-        if (!OpenStereoFrame(chain, packed)) CloseStereoFrame();
+        if (!OpenStereoFrame(chain, packed, true)) CloseStereoFrame();
     }
 
+    // Open the channel for AAControl first, but never deliver an unevaluated bootstrap pair.
+    extern bool AAOutputReady(UINT,UINT,bool);
+    if(world && (!AAReady(nativeDesc.width,nativeDesc.height) || !AAOutputReady(desc.width,desc.height,upscaled))){
+        ReleaseStereoObject(backbuffer);return;
+    }
     void* left = world ? ReadNativeEyeTexture(g_stereoPresentRenderer, 0x28) : backbuffer;
     void* right = world ? ReadNativeEyeTexture(g_stereoPresentRenderer, 0x30) : backbuffer;
     bool copied = false;
@@ -120,15 +135,44 @@ static void PublishSharedSceneFrame(void* chain, bool world, LONG64 key, ULONGLO
         }
 
         void** mutex = *(void***)g_stereoFrameMutex;
-        if (CompatibleSharedEye(leftDesc, desc) && CompatibleSharedEye(rightDesc, desc) &&
+#ifdef SUNLAB
+        if(world) Final136(g_stereoFrameContext,left,right);
+#endif
+        if (CompatibleSharedEye(leftDesc, nativeDesc) && CompatibleSharedEye(rightDesc, nativeDesc) &&
             ((AcquireStereoKey)mutex[8])(g_stereoFrameMutex, 0, 0) == S_OK)
         {
             typedef void (STDMETHODCALLTYPE* CopyRegion)(void*,void*,UINT,UINT,UINT,UINT,void*,UINT,const void*);
             void** context = *(void***)g_stereoFrameContext;
             const CopyRegion copy = (CopyRegion)context[46];
+            if (upscaled) {
+                if (!AAPublish(g_stereoFrameTexture,left,right)){
+                    ((ReleaseStereoKey)mutex[9])(g_stereoFrameMutex, 0);
+                    ReleaseStereoObject(left);ReleaseStereoObject(right);ReleaseStereoObject(backbuffer);
+                    return;
+                }
+            } else {
             copy(g_stereoFrameContext, g_stereoFrameTexture, 0, 0, 0, 0, right, 0, NULL);
-            copy(g_stereoFrameContext, g_stereoFrameTexture, 0, desc.width, 0, 0, left, 0, NULL);
-            PublishMenuDepth(world, key, RendererCommandSlot(g_stereoPresentRenderer));
+            copy(g_stereoFrameContext, g_stereoFrameTexture, 0, desc.width, 0, 0, left, 0, NULL); }
+            if(world)VisorPair(g_stereoFrameTexture,desc.width,desc.height,desc.format);
+            if(world && sight124::audit){
+                static DWORD due;
+                if((LONG)(GetTickCount()-due)>=0){
+                    due=GetTickCount()+400;
+                    char msg[256];int n=sprintf(msg,"reticle key=%I64d camera=%I64d config=%x eyes=%u depth=%u item=%u target=(%.3f %.3f %.3f) uv=(%.5f %.5f)(%.5f %.5f)\n",
+                        key,sight124::key,sight124::config,sight124::eyes,sight124::ready,g_rifleSlot.id,
+                        sight124::hit[0],sight124::hit[1],sight124::hit[2],
+                        sight124::pair[0].b[0],sight124::pair[0].b[1],sight124::pair[1].b[0],sight124::pair[1].b[1]);
+                    AppendTextFile("campaign_laser.txt",msg,n);
+                }
+            }
+            if(world && key && sight124::key==key && sight124::ready==3 && sight124::read()==sight124::config){
+                const bool drawn=SightDraw124(g_stereoFrameContext,g_stereoFrameTexture,sight124::pair);
+                static bool reported;
+                if(drawn && !reported){
+                    const char msg[]="EA reticle depth and stereo overlay submitted.\n";
+                    AppendTextFile("campaign_laser.txt",msg,sizeof(msg)-1);reported=true;
+                }
+            }
             ((FlushStereoContext)context[111])(g_stereoFrameContext);
             g_stereoFrameInfo->observedEyeTick = tick;
             g_stereoFrameInfo->eyeKey = key;
@@ -146,7 +190,8 @@ static void PublishSharedSceneFrame(void* chain, bool world, LONG64 key, ULONGLO
     {
         if (copied)
         {
-            ++g_sharedScenePairs;
+            ++g_sharedScenePairs; AADelivered();
+            AAFrameSent(key,g_stereoFrameInfo->serial,desc.width,desc.height);
             if (key && CampaignLensEnabled() && !CampaignScopeCropEnabled() && !CampaignScopeFadeEnabled()) RecordScopeFrameBudget();
         }
         else if (++g_sharedSceneMisses == 1 && (!left || !right))
@@ -169,3 +214,4 @@ static void FinishSharedSceneTrace()
         g_sharedScenePairs, g_sharedSceneMisses, g_sharedSceneFlatFrames, g_sharedSceneEyes[0], g_sharedSceneEyes[1]);
     AppendTextFile("prepared-scene.txt", report, (DWORD)size);
 }
+

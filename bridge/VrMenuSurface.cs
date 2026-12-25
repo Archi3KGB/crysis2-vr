@@ -129,6 +129,25 @@ internal static unsafe partial class Program
             graphics.FillRectangle(edge, bounds.X, bounds.Y, bounds.Width, 1);
         }
 
+        public void SaveRow(Rectangle box,string title,string file,string date,bool pointed)
+        {
+            if(pointed)highlight=Rectangle.Inflate(box,0,-2);
+            string place=SavePreview.Describe(file,out string time,out string number);
+            using var shot=SavePreview.Picture(file);
+            var thumb=new Rectangle(box.Left+10,box.Top+3,108,61);
+            if(shot!=null)graphics.DrawImage(shot,thumb);
+            else{
+                using var fill=new SolidBrush(Color.FromArgb(145,23,51,66));
+                graphics.FillRectangle(fill,thumb);
+                Write(number.Length>0?number:"START",thumb,compactNav,accent,true,false);
+            }
+            using var small=new Font("Segoe UI",20,FontStyle.Regular,GraphicsUnit.Pixel);
+            Write(title,new Rectangle(box.X+131,box.Y,box.Width-355,34),compactNav,pointed?ink:navInk,false,false);
+            Write(place,new Rectangle(box.X+131,box.Y+32,box.Width-355,32),small,ink,false,false);
+            Write(date,new Rectangle(box.Right-234,box.Y,219,34),small,muted,false,true);
+            Write((shot!=null?number+"    ":"")+time,new Rectangle(box.Right-230,box.Y+32,215,32),small,accent,false,true);
+        }
+
         public void Navigation(Rectangle box, string label, bool pointed)
         {
             if (pointed) highlight = Rectangle.Inflate(box, 0, -3);
@@ -266,3 +285,4 @@ internal static unsafe partial class Program
         }
     }
 }
+

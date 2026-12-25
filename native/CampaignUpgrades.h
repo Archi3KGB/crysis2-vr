@@ -32,10 +32,14 @@ struct UpgradeRequest
     int row;
     DWORD kind, reserved;
 };
-struct UpgradeBridge { UpgradeSnapshot native; UpgradeRequest host; };
+// Append the readout after the host request. Existing row and command offsets stay fixed.
+struct WeaponReadout { char name[64], description[512]; int values[5]; DWORD present; };
+static WeaponReadout g_readout;
+static void* g_readoutOwner;
+struct UpgradeBridge { UpgradeSnapshot native; UpgradeRequest host; WeaponReadout readout; char info[16][512]; unsigned int artSize; unsigned char art[65536]; };
 C_ASSERT(sizeof(UpgradeRow) == 156);
 C_ASSERT(sizeof(UpgradeSnapshot) == 2536);
-C_ASSERT(sizeof(UpgradeBridge) == 2584);
+C_ASSERT(FIELD_OFFSET(UpgradeBridge,art) == 11380);
 
 static unsigned char* g_upgradeGame, *g_upgradeSystem;
 static PVOID volatile* g_upgradeMenuTable, *g_upgradeObjectTable;
@@ -53,6 +57,7 @@ static bool CampaignSuitModulesMenuActive(ULONGLONG now)
     const ULONGLONG tick = (ULONGLONG)InterlockedCompareExchange64(&g_suitModulesFrameTick, 0, 0);
     return tick && tick <= now && now - tick <= 300;
 }
+static char g_moduleInfo[16][512];
 static UpgradeSnapshot g_upgradeSnapshot;
 static ULONGLONG g_upgradeSerial;
 static bool g_upgradeRenderingHidden, g_upgradeChanged;
@@ -144,6 +149,17 @@ static void RefreshUpgradeSnapshot(void* menu, void* root, int catalyst, int pur
     g_upgradeCapture = root;
     g_upgradeRefresh(menu);
     g_upgradeCapture = NULL;
+    // Campaign text_ui_messages uses NAMEsp for the description, not the MP _desc_sp key.
+    for(DWORD i=0;i<g_upgradeSnapshot.count;++i){
+        char label[80];
+        sprintf(label,"@PERK_%s_NAMEsp",g_upgradeSnapshot.rows[i].id);
+        for(char* c=label+6; *c && *c!='_'; ++c) if(*c>='a' && *c<='z') *c-=32;
+        typedef const wchar_t* (*FormatLabel)(const char*,const char*,const char*,const char*,const char*);
+        const wchar_t* s=((FormatLabel)(g_upgradeGame+0x5DE670))(label,NULL,NULL,NULL,NULL);
+        char* out=g_moduleInfo[i];
+        memset(out,0,512);
+        if(s && *s && *s!=L'@' && _wcsnicmp(s,L"perk_",5) && !WideCharToMultiByte(CP_UTF8,0,s,-1,out,512,NULL,NULL)) out[0]=0;
+    }
     ++g_upgradeSnapshot.revision;
 }
 
@@ -166,9 +182,32 @@ static void EndUpgradeMenu()
     memset(&g_upgradeSnapshot, 0, sizeof(g_upgradeSnapshot));
     if (LockUpgrades())
     {
+        if(g_upgradeBridge->native.session!=g_upgradeSnapshot.session || g_upgradeBridge->native.revision!=g_upgradeSnapshot.revision)
+            memcpy(g_upgradeBridge->info,g_moduleInfo,sizeof(g_moduleInfo));
         g_upgradeBridge->native = g_upgradeSnapshot;
         ReleaseMutex(g_upgradeMutex);
     }
+}
+
+static void LoadUpgradeArt()
+{
+    if (!g_upgradeBridge || g_upgradeBridge->artSize || !g_upgradeGame) return;
+    const unsigned char* system = (const unsigned char*)GetModuleHandleA("CrySystem.dll");
+    void* env = *(void**)(g_upgradeGame + GENV_RVA_IN_GAMEREAL);
+    void* pak = env ? *(void**)((unsigned char*)env + PCRYPAK_OFF) : NULL;
+    if (!system || !pak) return;
+    const ULONG_PTR* table = *(const ULONG_PTR**)pak;
+    const ULONG_PTR low = (ULONG_PTR)system, high = low + 0x41A000;
+    if (table[31] < low || table[31] >= high || table[33] < low || table[33] >= high ||
+        table[49] < low || table[49] >= high) return;
+    typedef FILE* (*PakOpen)(void*, const char*, const char*, unsigned);
+    typedef size_t (*PakRead)(void*, void*, size_t, size_t, FILE*);
+    typedef int (*PakClose)(void*, FILE*);
+    FILE* file=((PakOpen)table[31])(pak,"libs/ui/cw2_perk_icons.gfx","rb",0);
+    if(!file)return;
+    size_t size=((PakRead)table[33])(pak,g_upgradeBridge->art,1,sizeof(g_upgradeBridge->art),file);
+    ((PakClose)table[49])(pak,file);
+    if(size>0 && size<sizeof(g_upgradeBridge->art))g_upgradeBridge->artSize=(unsigned int)size;
 }
 
 static void UpdateUpgradeMenu(void* menu)
@@ -180,6 +219,7 @@ static void UpdateUpgradeMenu(void* menu)
     InterlockedExchange64(&g_suitModulesFrameTick, (LONG64)now);
     if (menu != g_upgradeMenu || root != g_upgradeRoot)
     {
+        LoadUpgradeArt();
         g_upgradeMenu = menu;
         g_upgradeRoot = root;
         g_upgradeSerial = 0;
@@ -240,6 +280,8 @@ static void UpdateUpgradeMenu(void* menu)
     g_upgradeSnapshot.hidden = g_upgradeRenderingHidden ? 1 : 0;
     if (LockUpgrades())
     {
+        if(g_upgradeBridge->native.session!=g_upgradeSnapshot.session || g_upgradeBridge->native.revision!=g_upgradeSnapshot.revision)
+            memcpy(g_upgradeBridge->info,g_moduleInfo,sizeof(g_moduleInfo));
         g_upgradeBridge->native = g_upgradeSnapshot;
         ReleaseMutex(g_upgradeMutex);
     }
@@ -327,3 +369,5 @@ static void StartCampaignUpgrades()
     AppendTextFile("campaign_upgrades.txt", line, sizeof(line) - 1);
     StartCampaignWeaponMenu();
 }
+
+

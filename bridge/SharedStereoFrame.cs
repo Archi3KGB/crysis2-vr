@@ -2,7 +2,7 @@ using System.IO.MemoryMappedFiles;
 using System.Runtime.InteropServices;
 using System.Numerics;
 
-internal readonly record struct StereoForearmPose(Vector3 Wrist, Vector3 Elbow, Vector3 Dorsal, float Radius);
+internal readonly record struct StereoForearmPose(Vector3 Wrist, Vector3 Elbow, Vector3 Dorsal, float Radius, Vector4 MapPose = default);
 internal readonly record struct MenuDepthPair(Vector3 Left, Vector3 Right);
 internal readonly record struct RenderedMenuHand(Vector3[] Joints, Vector3 Elbow, float Scale)
 {
@@ -19,7 +19,7 @@ internal readonly record struct RenderedMenuHand(Vector3[] Joints, Vector3 Elbow
 
 internal sealed unsafe class SharedStereoFrame : IDisposable
 {
-    private const string FrameMapName = @"Local\Crysis2-TestPad-Frame-v2";
+    private const string FrameMapName = @"Local\Crysis2-TestPad-Frame-AA132-Watch1";
     private const int OwnerPidOffset = 36, SerialOffset = 16, TokenOffset = 0;
     private readonly MemoryMappedFile map;
     private readonly MemoryMappedViewAccessor info;
@@ -74,7 +74,7 @@ internal sealed unsafe class SharedStereoFrame : IDisposable
         map = MemoryMappedFile.OpenExisting(FrameMapName, MemoryMappedFileRights.Read);
         try
         {
-            info = map.CreateViewAccessor(0, 0, MemoryMappedFileAccess.Read);
+            info = map.CreateViewAccessor(0, 392, MemoryMappedFileAccess.Read);
             try
             {
                 nint token = (nint)info.ReadInt64(TokenOffset);
@@ -103,10 +103,10 @@ internal sealed unsafe class SharedStereoFrame : IDisposable
         catch { map.Dispose(); throw; }
     }
 
-    public bool TryAcquire()
+    public bool TryAcquire(uint timeoutMs=0)
     {
         var acquire = (delegate* unmanaged<nint, ulong, uint, int>)(*(nint**)keyed)[8];
-        int result = acquire(keyed, 1, 0);
+        int result = acquire(keyed, 1, timeoutMs);
         if (result == 258) return false;
         if (result != 0) throw new InvalidOperationException($"Acquire shared stereo texture returned 0x{result:X8}.");
         LastSerial = info.ReadInt64(SerialOffset);
@@ -121,29 +121,28 @@ internal sealed unsafe class SharedStereoFrame : IDisposable
         FlatImageWidth = stamp == duplicatedSideBySideMovie ? Width / 4 : PackedFlat ? Width / 2 : Width;
         Scoped = stamp < 0 && !PackedFlat;
         EyeKey = PackedFlat ? 0 : Scoped ? -stamp : stamp;
-        float radius = info.Capacity >= 88 && !Scoped && !Flat ? info.ReadSingle(84) : 0;
-        Forearm = radius is >= 0.015f and <= 0.065f
-            ? new StereoForearmPose(ReadVector(48), ReadVector(60), ReadVector(72), radius) : null;
-        MenuHand = null;
-        const int menuPointsOffset = 88, menuScaleOffset = menuPointsOffset + RenderedMenuHand.JointCount * 12;
-        float handScale = info.Capacity >= menuScaleOffset + 4 && Forearm.HasValue ? info.ReadSingle(menuScaleOffset) : 0;
-        if (handScale is >= 0.6f and <= 1.4f && Forearm is StereoForearmPose arm)
-        {
-            var points = new Vector3[RenderedMenuHand.JointCount];
-            for (int i = 0; i < points.Length; i++) points[i] = ReadVector(menuPointsOffset + i * 12);
-            if (Array.TrueForAll(points, p => p.LengthSquared() < 9)) MenuHand = new(points, arm.Elbow, handScale);
-        }
+        (Forearm,MenuHand)=ReadArm132(info,!Scoped&&!Flat);
         MenuDepth = null;
-        const int menuDepthTokenOffset = 344, menuDepthEyesOffset = 352;
-        long handle = info.Capacity >= menuDepthEyesOffset + 24 && !Flat && !Scoped
-            ? info.ReadInt64(menuDepthTokenOffset) : 0;
-        if (handle != 0)
-        {
-            Vector3 left = ReadVector(menuDepthEyesOffset), right = ReadVector(menuDepthEyesOffset + 12);
-            if (ValidDepth(left) && ValidDepth(right) && OpenMenuDepth(handle))
-                MenuDepth = new(left, right);
-        }
+        // No depth handle is imported by the AA132 pilot. Use the paired articulated hand mask.
         return true;
+    }
+
+    internal static (StereoForearmPose?,RenderedMenuHand?) ReadArm132(MemoryMappedViewAccessor info,bool world)
+    {
+        if(!world||info.Capacity<88)return default;
+        float radius=info.ReadSingle(84);
+        if(!(radius is >=0.015f and <=0.065f))return default;
+        Vector3 V(int i)=>new(info.ReadSingle(i),info.ReadSingle(i+4),info.ReadSingle(i+8));
+        StereoForearmPose arm=new(V(48),V(60),V(72),radius, info.Capacity>=360 ? new Vector4(V(344),info.ReadSingle(356)) : default);
+        const int at=88, scaleAt=at+RenderedMenuHand.JointCount*12;
+        float scale=info.Capacity>=scaleAt+4?info.ReadSingle(scaleAt):0;
+        if(!(scale is >=0.6f and <=1.4f))return (arm,null);
+        var joints=new Vector3[RenderedMenuHand.JointCount];
+        for(int i=0;i<joints.Length;i++){
+            joints[i]=V(at+i*12);
+            if(!(joints[i].LengthSquared()<9))return (arm,null);
+        }
+        return (arm,new RenderedMenuHand(joints,arm.Elbow,scale));
     }
 
     private static bool ValidDepth(Vector3 depth) =>

@@ -74,6 +74,7 @@ static bool CampaignHudMovie(void* player, const char* expected)
 
 #include "CampaignPauseDetail.h"
 #include "TacticalVisor.h"
+#include "WristRadar.h"
 #include "CampaignSubtitles.h"
 
 static void SetCampaignHudClip(void* player, const char* path, bool shown)
@@ -179,6 +180,32 @@ static void RenderCampaignFlash(void* player, bool renderToTexture)
     g_flashRenderOriginal(player, renderToTexture);
 }
 
+// A confirmed campaign exit can leave the title movie running with an empty
+// screen stack. Recover only that transition, never startup or ordinary loads.
+static ULONGLONG g_returnHomeUntil, g_homeEmptySince;
+static bool RecoverCampaignHome(void* frontend, int screen, ULONGLONG now)
+{
+    if (!g_returnHomeUntil) return false;
+    if (now >= g_returnHomeUntil) { g_returnHomeUntil = 0; return false; }
+    if (CampaignHasPlayer() || CampaignVideoPlaying())
+    {
+        g_homeEmptySince = 0;
+        return false;
+    }
+    if (screen || g_detailSplash || g_detailRows)
+    {
+        g_returnHomeUntil = 0;
+        return false;
+    }
+    if (!g_homeEmptySince) g_homeEmptySince = now;
+    if (now - g_homeEmptySince < 650) return false;
+    g_returnHomeUntil = 0;
+    g_pauseExecute(frontend, 0x04, "main");
+    static const char note[] = "Return to menu: requested main after empty frontend.\n";
+    AppendTextFile("pause_routes.txt", note, sizeof(note)-1);
+    return true;
+}
+
 static void UpdateCampaignPause(void* frontend, float delta)
 {
     g_pauseUpdateOriginal(frontend, delta);
@@ -190,6 +217,7 @@ static void UpdateCampaignPause(void* frontend, float delta)
     PublishPauseDetail(frontend, screen);
     const ULONGLONG weaponMenu = (ULONGLONG)InterlockedExchange64(&g_questWeaponMenuTick, 0);
     const ULONGLONG now = GetTickCount64();
+    if (RecoverCampaignHome(frontend, screen, now)) return;
     if (g_pauseDisplayDeadline && now >= g_pauseDisplayDeadline)
         FinishPauseDisplay(frontend, false);
     if (weaponMenu && weaponMenu <= now && now - weaponMenu <= 250 && g_detailAction &&
@@ -216,8 +244,9 @@ static void UpdateCampaignPause(void* frontend, float delta)
     if (queued > now || now - queued > 750 || requestScreen != (unsigned int)screen) return;
     const LONG64 hidden = InterlockedCompareExchange64(&g_pauseBridge->hiddenTick, 0, 0);
     const LONG64 panel = InterlockedCompareExchange64(&g_pauseBridge->panelTick, 0, 0);
-    if (hidden <= 0 || panel <= 0 || hidden > now || panel > now ||
-        now - hidden > 250 || now - panel > 250) return;
+    const bool enteringTitle = choice == 15 && g_detailSplash && !CampaignHasPlayer();
+    if (!enteringTitle && (hidden <= 0 || panel <= 0 || hidden > now || panel > now ||
+        now - hidden > 250 || now - panel > 250)) return;
 
     DWORD owner = 0;
     GetWindowThreadProcessId(GetForegroundWindow(), &owner);
@@ -243,15 +272,25 @@ static void UpdateCampaignPause(void* frontend, float delta)
         if (!PreviewPauseDisplay(frontend, now)) return;
     }
     else if (choice == 13)
+    {
+        g_homeEmptySince = 0;
+        g_returnHomeUntil = now + 30000;
         g_pauseExecute(frontend, 0x0F, "");
+    }
     else if (choice == 14)
     {
         if (!SubmitPauseBinding(frontend,VK_ESCAPE)) return;
     }
     else if (choice == 15)
+    {
+        if (!enteringTitle) return;
         g_pauseExecute(frontend, 0x15, "");
+    }
     else if (choice == 16)
+    {
+        if (screen != 4 || CampaignHasPlayer()) return;
         g_pauseExecute(frontend, 0x26, "");
+    }
     else if (choice == 17)
     {
         if (!RunConsoleCommand("quit")) return;
@@ -362,12 +401,15 @@ static void StartCompactCampaignMenu()
         memcmp(module + 0x12F510, viewportCode, sizeof(viewportCode))) return;
     PVOID volatile* slot = (PVOID volatile*)(module + 0x461810);
     if (*slot != module + 0x12F510 || *(PVOID*)(module + 0x461998) != module + 0x138300) return;
+    if (*(PVOID*)(module+0x461918)==module+0x134450)
+        g_radarRead=(RadarGetVariable)(module+0x134450);
     g_flashViewportOriginal = (FlashViewportFn)*slot;
     g_flashMoviePath = (FlashMoviePathFn)(module + 0x138300);
     if (SetCameraProbeSlot(slot, *slot, (PVOID)SetCompactMenuViewport))
     {
         g_flashViewportSlot = slot;
         StartCampaignPause(module);
+        StartRadar(module);
         StartTacticalVisor();
         StartCampaignSubtitles();
     }
@@ -375,6 +417,7 @@ static void StartCompactCampaignMenu()
 
 static void StopCompactCampaignMenu()
 {
+    StopRadar();
     StopCampaignSubtitles();
     StopTacticalVisor();
     StopPauseDetail();
@@ -401,3 +444,4 @@ static void StopCompactCampaignMenu()
     SetCameraProbeSlot(g_flashViewportSlot, (PVOID)SetCompactMenuViewport, (PVOID)g_flashViewportOriginal);
     g_flashViewportSlot = NULL;
 }
+

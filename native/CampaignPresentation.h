@@ -78,7 +78,7 @@ static unsigned int CampaignBridgeState()
 {
     const ULONGLONG now = GetTickCount64();
     const LONG64 sample = g_campaignMovieState ? *g_campaignMovieState : 0;
-    const ULONGLONG tick = (ULONGLONG)(sample >> 4);
+    const ULONGLONG tick = (ULONGLONG)((sample & ~(31LL<<58)) >> 4);
     return tick && tick <= now && now - tick <= 500 ? (unsigned int)(sample & 15) : 0;
 }
 
@@ -113,7 +113,8 @@ struct CampaignSequenceView
 static SRWLOCK g_campaignSequenceViewLock = SRWLOCK_INIT;
 static CampaignSequenceView g_campaignSequenceView;
 
-static void UpdateCampaignSequencePlayerView(void* actor, const float* root, const float* view, bool active)
+static volatile LONG64 lastTraversalCue;
+static void UpdateCampaignSequencePlayerView(void* actor, const float* root, const float* view, bool active, const float* eye)
 {
     if (!root) return;
     const ULONGLONG now = GetTickCount64();
@@ -141,8 +142,15 @@ static void UpdateCampaignSequencePlayerView(void* actor, const float* root, con
     {
         const int translation[] = {3, 7, 11};
         for (int axis = 0; axis < 3; ++axis)
-            sample.level[translation[axis]] = root[translation[axis]] + sample.eyeOffset[axis];
+                        sample.level[translation[axis]] = eye ? eye[axis]+sample.level[axis*4+1]*.07f : root[translation[axis]] + sample.eyeOffset[axis];
+        static ULONGLONG nextReport;
+        if(now>=nextReport){
+            nextReport=now+500;
+            char line[170]; int len=sprintf(line,"Sequence anchor bone=%d tick=%I64u xyz=%.3f,%.3f,%.3f\n",eye?1:0,now,sample.level[3],sample.level[7],sample.level[11]);
+            AppendTextFile("campaign_presentation.txt",line,len);
+        }
     }
+    if(!active)InterlockedExchange64(&lastTraversalCue,0);
     sample.active = active;
     sample.tick = now;
     ReleaseSRWLockExclusive(&g_campaignSequenceViewLock);
@@ -150,11 +158,13 @@ static void UpdateCampaignSequencePlayerView(void* actor, const float* root, con
 
 static bool ReadCampaignTrackedSequenceView(float* view)
 {
-    if (!CampaignKeepsTrackedSequencePose()) return false;
+    if (!CampaignKeepsTrackedSequencePose() && !((CampaignBridgeState() & 4) && CampaignScriptedCamera())) return false;
     const ULONGLONG now = GetTickCount64();
     AcquireSRWLockShared(&g_campaignSequenceViewLock);
     const CampaignSequenceView& sample = g_campaignSequenceView;
-    const bool fresh = sample.active && sample.tick && now >= sample.tick && now - sample.tick <= 180;
+    const LONG64 cue=InterlockedCompareExchange64(&lastTraversalCue,0,0);
+    const bool traversal=cue && now-(ULONGLONG)cue<15000;
+    const bool fresh = !traversal && sample.active && sample.tick && now >= sample.tick && now - sample.tick <= 180;
     if (fresh) memcpy(view, sample.level, sizeof(sample.level));
     ReleaseSRWLockShared(&g_campaignSequenceViewLock);
     return fresh;
@@ -261,9 +271,49 @@ static void UpdateCampaignScriptedInputLock(bool player, bool film)
     }
 }
 
+// Use the campaign heartbeat's high flag. A stale or lost observer restores
+// the previous HUD setting. Never retain engine CVar pointers across levels.
+static void DowntownWarmup(bool requested){
+    static bool owned=false;
+    static float previous=0;
+    if(requested==owned)return;
+    void* var=CampaignRenderVariable("r_ShadersWarmup");
+    if(!var)return;
+    void** ops=*(void***)var;
+    auto read=(float(*)(void*))ops[3];
+    auto write=(void(*)(void*,float))ops[6];
+    if(requested)previous=read(var);
+    if(previous!=0 && (requested || read(var)==0))write(var,requested?0.f:previous);
+    owned=requested;
+    char line[160];
+    int size=sprintf(line,"Downtown warmup tick=%llu deferred=%d original=%.1f active=%.1f\n",GetTickCount64(),requested,previous,read(var));
+    AppendTextFile("campaign_presentation.txt",line,size);
+}
+static void StartSurface(bool); static bool visorEnabled; static void UpdateVisorHud(){
+    static bool owned=false;
+    static float previous=0;
+    LONG64 sample=g_campaignMovieState?*g_campaignMovieState:0;
+    ULONGLONG tick=(sample & ~(31LL<<58))>>4,now=GetTickCount64();
+    DowntownWarmup((sample&(1LL<<59)) && tick<=now && now-tick<10000);
+    bool on=(sample&(1LL<<62)) && tick<=now && now-tick<500 && !CampaignPresentationIsFlat();
+    StartSurface(on); if(on==owned)return;
+    void* var=CampaignRenderVariable("r_PostProcessHUD3D");
+    if(!var)return;
+    void** ops=*(void***)var;
+    auto read=(float(*)(void*))ops[3];
+    auto write=(void(*)(void*,float))ops[6];
+    if(on)previous=read(var);
+    if(on || read(var)==1.f)write(var,on?1.f:previous);
+    owned=on;visorEnabled=on;
+    char line[140];
+    int size=sprintf(line,"Visor HUD tick=%llu requested=%d active=%.1f\n",now,on,read(var));
+    AppendTextFile("campaign_presentation.txt",line,size);
+}
+
 static void UpdateCampaignPresentation()
 {
     if (!CampaignPresentationEnabled()) return;
+    UpdateVisorHud();
     const bool player = CampaignHasPlayer();
     const bool film = CampaignVideoPlaying();
     UpdateCampaignScriptedInputLock(player, film);
@@ -300,3 +350,5 @@ static void SetCampaignStereoMode(LONG wantStereo)
         "Campaign presentation: flat menu or video.\n";
     AppendTextFile("campaign_presentation.txt", line, (DWORD)strlen(line));
 }
+
+

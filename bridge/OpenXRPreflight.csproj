@@ -9,6 +9,7 @@
   <ItemGroup>
     <FrameworkReference Include="Microsoft.WindowsDesktop.App.WindowsForms" />
     <EmbeddedResource Include="QuestGlyphs/*.png" LogicalName="QuestGlyphs.%(Filename)%(Extension)" />
+    <EmbeddedResource Include="../compiled/Triangle.cso;../compiled/Edges.cso;../compiled/Weights.cso;../compiled/Resolve.cso;../compiled/Sharpen.cso;../compiled/AreaTex.lut;../compiled/SearchTex.lut" LogicalName="StereoAA.%(Filename)%(Extension)" />
   </ItemGroup>
 </Project>
 

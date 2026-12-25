@@ -4,7 +4,7 @@ internal static unsafe partial class Program
 {
     private enum SupportStyle : uint { Foregrip = 1, Pistol = 2 }
 
-    private readonly record struct WeaponSupport(uint Item, Vector3 Offset, SupportStyle Style);
+    private readonly record struct WeaponSupport(uint Item, Vector3 Offset, SupportStyle Style, bool Guided = false);
 
     private struct RifleSupportGrip
     {
@@ -14,6 +14,7 @@ internal static unsafe partial class Program
         private WeaponSupport attached;
         private long releaseGraceUntil;
         private Quaternion aimCorrection;
+        private Quaternion rearAtPickup;
         private bool waitingForHand;
         private bool anchoringHand;
         public bool IsSupporting => hold == Hold.Support;
@@ -49,6 +50,10 @@ internal static unsafe partial class Program
                     CanGrabSupport(weapon, palm, available);
                 hold = canGrab ? Hold.Support : canInteract ? Hold.Interact : Hold.Free;
                 attached = canGrab ? grip.Value : default;
+                if (canGrab && attached.Guided){
+                    var pose=rifle.Value;
+                    rearAtPickup=Quaternion.Normalize(new(pose.Qx,pose.Qy,pose.Qz,pose.Qw));
+                }
                 releaseGraceUntil = 0;
                 aimCorrection = Quaternion.Identity;
                 // Use a generous grab radius, with a tighter range for changing the gun's aim.
@@ -63,6 +68,11 @@ internal static unsafe partial class Program
                 if (main.LengthSquared() is >= 0.5f and <= 1.5f)
                 {
                     main = Quaternion.Normalize(main);
+                    // Keep the rear hand as a pivot. Only front-hand displacement steers the swarm.
+                    if(attached.Guided){
+                        main=rearAtPickup;
+                        current=current with { Qx=main.X, Qy=main.Y, Qz=main.Z, Qw=main.W };
+                    }
                     if (attached.Style == SupportStyle.Pistol)
                     {
                         anchoringHand = true;
@@ -103,6 +113,7 @@ internal static unsafe partial class Program
 
         private static bool CanGrabSupport(Pose rifle, Pose left, WeaponSupport grip)
         {
+            if(grip.Guided) return IsNearSupport(rifle,left,grip);
             return TrySupportOffset(rifle, left, grip, out Vector3 offset) && offset.LengthSquared() <= GrabRadius * GrabRadius;
         }
 
@@ -281,6 +292,21 @@ internal static unsafe partial class Program
             menuGrip.Update(squeeze, rifle, null, carbine, selectingSuit: true, now: 2700);
             if (menuGrip.IsSupporting)
                 throw new InvalidOperationException("Suit grip protection carried across a confirmed weapon change.");
+            var swarm = new WeaponSupport(3, new Vector3(-.255f,.04f,-.49f), SupportStyle.Foregrip, true);
+            var front = rifle with { X=rifle.X+swarm.Offset.X, Y=rifle.Y+swarm.Offset.Y, Z=rifle.Z+swarm.Offset.Z };
+            RifleSupportGrip guided = default;
+            guided.Update(release,rifle,front,swarm);
+            guided.Update(squeeze,rifle,front,swarm,canInteract:true);
+            var twist = rifle with { Qy=.5f, Qw=.8660254f };
+            var steady = guided.Update(squeeze,twist,front,swarm).Value;
+            var moved = guided.Update(squeeze,twist,front with { X=front.X+.17f },swarm).Value;
+            if(!guided.IsSupporting || MathF.Abs(steady.Qy)>.001f || MathF.Abs(moved.Qy)<.05f)
+                throw new InvalidOperationException("Swarmer front-hand steering failed.");
+            if(guided.Update(release,twist,front,swarm).Value.Qy!=twist.Qy || guided.IsSupporting)
+                throw new InvalidOperationException("Rear hand aim did not resume.");
+            guided.Update(squeeze,twist,away,swarm,canInteract:true);
+            if(!guided.IsInteracting) throw new InvalidOperationException("Swarmer release away from handle blocked.");
+            Console.WriteLine("Swarmer steering, wrist isolation, and release passed.");
             Console.WriteLine("Rifle grips, wide movement, pistol braces, suit selector tracking gaps, release grace, weapon swaps, and Interact passed.");
         }
     }

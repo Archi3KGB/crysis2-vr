@@ -1,4 +1,4 @@
-// D3D11/DXGI methods used by the version-checked TestPad Present hook.
+﻿// D3D11/DXGI methods used by the version-checked TestPad Present hook.
 struct StereoTextureDesc
 {
     UINT width, height, mips, arraySize, format, samples, quality, usage, bind, cpu, misc;
@@ -15,7 +15,14 @@ struct StereoFrameInfo
     LONG64 menuDepthToken;
     MenuEyeDepth menuDepth[2];
 };
-C_ASSERT(sizeof(StereoFrameInfo) == 376);
+C_ASSERT(sizeof(StereoFrameInfo) == 392);
+C_ASSERT(FIELD_OFFSET(StereoFrameInfo, eyeKey) == 40);
+C_ASSERT(FIELD_OFFSET(StereoFrameInfo, forearm) == 48);
+C_ASSERT(FIELD_OFFSET(StereoForearm, radius) == 36);
+C_ASSERT(FIELD_OFFSET(StereoForearm, menuHand) == 40);
+C_ASSERT(FIELD_OFFSET(StereoForearm, menuHandScale) == 292);
+C_ASSERT(FIELD_OFFSET(StereoFrameInfo, menuDepthToken) == 360);
+C_ASSERT(FIELD_OFFSET(StereoFrameInfo, menuDepth) == 368);
 
 static const LONG64 kPackedFlatFrame = (-9223372036854775807LL - 1);
 static const LONG64 kDuplicatedSideBySideMovie = kPackedFlatFrame + 1;
@@ -66,7 +73,7 @@ static void CloseStereoFrame()
     ReleaseStereoObject(g_stereoFrameContext);
 }
 
-static bool OpenStereoFrame(void* chain, const StereoTextureDesc& source)
+static bool OpenStereoFrame(void* chain, const StereoTextureDesc& source, bool composite=false)
 {
     if (source.width < 2 || (source.width & 1) || !source.height ||
         source.samples != 1 || (source.format != 28 && source.format != 29 &&
@@ -78,7 +85,7 @@ static bool OpenStereoFrame(void* chain, const StereoTextureDesc& source)
     void** methods = *(void***)device;
     StereoTextureDesc target = source;
     target.usage = 0;
-    target.bind = 8;
+    target.bind = composite ? 40 : 8;
     target.cpu = 0;
     target.misc = 0x100;
     result = ((DeviceCreateTexture)methods[5])(device, &target, NULL, &g_stereoFrameTexture);
@@ -96,7 +103,7 @@ static bool OpenStereoFrame(void* chain, const StereoTextureDesc& source)
         FAILED(texture->QueryInterface(kStereoKeyed, &g_stereoFrameMutex))) return false;
 
     g_stereoFrameMapping = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0,
-        sizeof(StereoFrameInfo), "Local\\Crysis2-TestPad-Frame-v2");
+        sizeof(StereoFrameInfo), "Local\\Crysis2-TestPad-Frame-AA132-Watch1");
     if (!g_stereoFrameMapping) return false;
     g_stereoFrameInfo = (StereoFrameInfo*)MapViewOfFile(g_stereoFrameMapping, FILE_MAP_WRITE, 0, 0, sizeof(StereoFrameInfo));
     if (!g_stereoFrameInfo) return false;
@@ -105,6 +112,7 @@ static bool OpenStereoFrame(void* chain, const StereoTextureDesc& source)
     g_stereoFrameInfo->height = target.height;
     g_stereoFrameInfo->format = target.format;
     g_stereoFrameInfo->serial = 0;
+    g_stereoFrameInfo->menuDepthToken = 0; // 132 only publishes hand pose, no shared GPU depth.
     InterlockedExchange64(&g_stereoFrameInfo->token, (LONG64)token);
     char report[160];
     const int length = sprintf(report, "Shared stereo texture: %ux%u format=%u\n", target.width, target.height, target.format);
@@ -143,4 +151,3 @@ static void CopyStereoFrame(void* chain, ULONGLONG eyeTick, LONG64 eyeKey, const
     }
     ReleaseStereoObject(source);
 }
-

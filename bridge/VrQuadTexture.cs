@@ -6,6 +6,7 @@ internal static unsafe partial class Program
 {
     private sealed class VrQuadTexture : IDisposable
     {
+        private uint xrFormat;
         private readonly nint instance, context, chain;
         private readonly SwapImage[] images;
         private readonly byte[] pixels;
@@ -21,6 +22,7 @@ internal static unsafe partial class Program
             this.height = height;
             pixels = new byte[width * height * 4];
             chain = CreateTestSwapchain(instance, session, (uint)width, (uint)height, false, out long format);
+            xrFormat=(uint)format;
             rgba = format is 28 or 29;
             try
             {
@@ -54,6 +56,10 @@ internal static unsafe partial class Program
                 for (int i = 0; i < pixels.Length; i += 4)
                     (pixels[i], pixels[i + 2]) = (pixels[i + 2], pixels[i]);
 
+            SubmitPixels();
+        }
+        public void SubmitPixels()
+        {
             fixed (byte* data = pixels)
                 UploadPixels((nint)data, (uint)(width * 4));
         }
@@ -79,6 +85,24 @@ internal static unsafe partial class Program
             finally { image.UnlockBits(bits); }
         }
 
+        public void UploadCrop(nint source, Rectangle r)
+        {
+            if(r.Width!=width || r.Height!=height || r.Left<0 || r.Top<0) throw new ArgumentException("Invalid card bounds");
+            FrameInfo acquire = new() { Type=55 };
+            Check(xrAcquireSwapchainImage(chain,&acquire,out uint index),"Acquire menu card",instance);
+            WaitImage wait = new() { Type=56,Timeout=long.MaxValue };
+            Check(xrWaitSwapchainImage(chain,&wait),"Wait menu card",instance);
+            try {
+                int* box=stackalloc int[6]{r.Left,r.Top,0,r.Right,r.Bottom,1};
+                var copy=(delegate* unmanaged<nint,nint,uint,uint,uint,uint,nint,uint,int*,void>)(*(nint**)context)[46];
+                copy(context,images[index].Texture,0,0,0,0,source,0,box);
+                mixer?.Keep(chain,images[index].Texture,xrFormat);
+            }finally{
+                FrameInfo release=new(){Type=57};
+                Check(xrReleaseSwapchainImage(chain,&release),"Release menu card",instance);
+            }
+        }
+
         public void CopyFromGpu(nint source)
         {
             FrameInfo acquire = new() { Type = 55 };
@@ -89,6 +113,7 @@ internal static unsafe partial class Program
             {
                 var copy = (delegate* unmanaged<nint, nint, nint, void>)(*(nint**)context)[47];
                 copy(context, images[index].Texture, source);
+                mixer?.Keep(chain,images[index].Texture,xrFormat);
             }
             finally
             {
@@ -107,6 +132,9 @@ internal static unsafe partial class Program
             {
                 var update = (delegate* unmanaged<nint, nint, uint, nint, nint, uint, uint, void>)(*(nint**)context)[48];
                 update(context, images[index].Texture, 0, 0, data, pitch, 0);
+                mixer?.Keep(chain,images[index].Texture,xrFormat);
+                if (probeFlush) ((delegate* unmanaged<nint,void>)(*(nint**)context)[111])(context);
+                if(nativePimax)TraceTransfer(chain,index,"UpdateSubresource",probeFlush);
             }
             finally
             {
@@ -122,6 +150,6 @@ internal static unsafe partial class Program
             Image = new SubImage { Swapchain = chain, Width = width, Height = height }
         };
 
-        public void Dispose() => xrDestroySwapchain(chain);
+        public void Dispose() { mixer?.Forget(chain); transfers.Remove(chain); xrDestroySwapchain(chain); }
     }
 }

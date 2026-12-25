@@ -1,0 +1,5 @@
+Crysis 2 VR
+Original mod and lead development by Archi3KGB.
+Advanced AA, rendering and compatibility contributions by Martysl1 (Martin).
+See SMAA-LICENSE.txt for the SMAA authors and license.
+This software contains source code provided by NVIDIA Corporation.

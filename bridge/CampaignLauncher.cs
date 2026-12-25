@@ -3,6 +3,10 @@ using System.Diagnostics;
 
 internal static unsafe partial class Program
 {
+    [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "GetSystemMetrics")]
+    private static extern int SceneSystemMetric(int index);
+    private const int SceneMousePresent = 19;
+
     private static int LaunchCampaign(string[] options)
     {
         int stageIndex = Array.IndexOf(options, "--campaign-directory");
@@ -18,6 +22,7 @@ internal static unsafe partial class Program
         string bridgeExe = Path.Combine(AppContext.BaseDirectory, "OpenXRPreflight.exe");
         string gameLog = Path.Combine(gameDirectory, "Game.log");
         string saves = Path.Combine(gameDirectory, "USER", "SaveGames");
+        int checkpointIndex = Array.IndexOf(options, "--campaign-checkpoint");
         bool pcOnly = options.Contains("--campaign-pc-only");
         bool transportFixture = options.Contains("--campaign-transport-fixture");
         bool dualCamera = options.Contains("--campaign-dual-camera");
@@ -68,7 +73,37 @@ internal static unsafe partial class Program
 
             string logs = Directory.CreateDirectory(Path.Combine(stage, "sessions",
                 DateTime.Now.ToString("yyyyMMdd-HHmmss-fff"))).FullName;
+            var targetSize = renderSize;
+            bool ngx = preparedScene && runtimeSized && !pcOnly && !renderCheck;
+            if (ngx)
+            {
+                // Always start the installed renderer. NGX is optional.
+                bool localDlss = File.Exists(Path.Combine(Path.GetDirectoryName(gameExe)!, "nvngx_dlss.dll"));
+                renderSize = NgxInputSize(targetSize, localDlss ? profile.AntiAliasing : 1);
+            }
             var gameStart = new ProcessStartInfo(gameExe) { WorkingDirectory = gameDirectory };
+            if (ngx)
+            {
+                // Set once, before map load. Live POM changes rebuild material permutations.
+                Configure129(gameStart, gameDirectory, profile);
+                gameStart.Environment["C2AA_ROOT"]=gameDirectory;
+                gameStart.Environment["C2AA_SCALE"]=profile.RenderScalePercent.ToString();
+                gameStart.Environment["C2AA_MODE"]=profile.AntiAliasing.ToString();
+                gameStart.Environment["C2AA_PRESET"]=profile.NgxPreset.ToString();
+                gameStart.Environment["C2AA_WIDTH"]=renderSize.Width.ToString();
+                gameStart.Environment["C2AA_HEIGHT"]=renderSize.Height.ToString();
+                gameStart.Environment["C2AA_OUT_WIDTH"]=targetSize.Width.ToString();
+                gameStart.Environment["C2AA_OUT_HEIGHT"]=targetSize.Height.ToString();
+                gameStart.Environment["C2AA_LOG"]=Path.Combine(logs,"engine-aa.log");
+                gameStart.ArgumentList.Add("-vr-prepared-trace-hdr");
+                if(options.Contains("--legacy-decals")) gameStart.ArgumentList.Add("-vr-legacy-decals");
+                // Native resolution DLAA exhausted the dynamic texture pool in BatteryPark.
+                if ((long)targetSize.Width * targetSize.Height * 130 * 130 >= 25_000_000L * profile.RenderScalePercent * profile.RenderScalePercent)
+                {
+                    gameStart.ArgumentList.Add("+r_DynTexMaxSize");
+                    gameStart.ArgumentList.Add("1024");
+                }
+            }
             string[] flags =
             {
                 "-vr-campaign-launch", "-vr-interface", "-vr-sharp-visor", "-vr-stereo-decals", "-vr-first-person-arms",
@@ -78,6 +113,7 @@ internal static unsafe partial class Program
                 "+r_Fullscreen", "0", "+r_Width", renderSize.Width.ToString(), "+r_Height", renderSize.Height.ToString(),
                 "+r_StereoMode", "0", "+r_StereoOutput", "4",
                 "+r_StereoEyeDist", "0", "+r_PostMSAA", "0", "+r_DepthOfField", profile.DepthOfField ? "2" : "0",
+                // The native renderer arms the velocity pass only while actually rendering temporal AA.
                 "+r_MotionBlur", "0", "+r_MotionBlurShutterSpeed", "0",
                 "+hud_hide", "0", "+hud_Crosshair", "0", "+r_PostProcessHUD3D", "0", "+HUD_setCustomSafeArea", "0.42", "0.46",
                 "+i_useCharacterAttachments", "0", "+r_NoDrawNear", "1", "+r_Beams", "0", "+r_SSReflections", "0",
@@ -189,6 +225,16 @@ internal static unsafe partial class Program
                     gameStart.ArgumentList.Add("-vr-render-lab");
                 }
             }
+            else if (checkpointIndex >= 0)
+            {
+                string checkpoint = options.ElementAtOrDefault(checkpointIndex + 1);
+                if (string.IsNullOrEmpty(checkpoint) || Path.GetFileName(checkpoint) != checkpoint ||
+                    !checkpoint.EndsWith(".CSF", StringComparison.OrdinalIgnoreCase) ||
+                    !File.Exists(Path.Combine(saves, checkpoint)))
+                    throw new InvalidOperationException("Choose an existing campaign checkpoint from this test copy.");
+                gameStart.ArgumentList.Add("+load");
+                gameStart.ArgumentList.Add(checkpoint);
+            }
             else if (options.Contains("--campaign-resume") && Directory.Exists(saves) && Directory.EnumerateFiles(saves, "*.CSF").Any())
                 gameStart.ArgumentList.Add("+loadLastSave");
             if (options.Contains("--campaign-keypad-check"))
@@ -207,6 +253,14 @@ internal static unsafe partial class Program
                 foreach (string argument in route) gameStart.ArgumentList.Add(argument);
             }
 
+            if (preparedScene)
+            {
+                if (SceneSystemMetric(SceneMousePresent) == 0)
+                    gameStart.ArgumentList.Add("-nomouse");
+                // Listen for prop ownership requests, including after a live toggle.
+                if (File.Exists(Path.Combine(gameDirectory,"GameCrysis2","Scripts","Crysis2VR","SceneHands.lua")))
+                    gameStart.ArgumentList.Add("-vr-scene-props");
+            }
             using var game = Process.Start(gameStart) ?? throw new InvalidOperationException("Crysis 2 could not start.");
             File.WriteAllText(Path.Combine(logs, "game-pid.txt"), game.Id.ToString());
             Console.WriteLine($"Crysis 2 started. Logs are in {logs}.");
@@ -237,6 +291,8 @@ internal static unsafe partial class Program
             while (!game.HasExited && !SharedStereoFrame.HasPublishedFrame(game.Id))
                 game.WaitForExit(100);
 
+            bool fallback = false;
+            int consecutiveFailures = 0;
             for (int attempt = 1; !game.HasExited; ++attempt)
             {
                 var xrStart = new ProcessStartInfo(bridgeExe)
@@ -246,6 +302,8 @@ internal static unsafe partial class Program
                     RedirectStandardOutput = true,
                     RedirectStandardError = true
                 };
+                xrStart.Environment["C2VR_LAUNCH_AA"] = profile.AntiAliasing.ToString();
+                if (ngx) xrStart.Environment["C2VR_OUTPUT_SIZE"] = $"{targetSize.Width} × {targetSize.Height}";
                 if (!options.Contains("--campaign-system-runtime"))
                     xrStart.Environment["XR_RUNTIME_JSON"] = runtime;
                 string[] arguments =
@@ -284,6 +342,7 @@ internal static unsafe partial class Program
                     if (compactCapture || captureGrabs) xrStart.ArgumentList.Add(StereoPairCapture.CompactOption);
                     if (captureGrabs) xrStart.ArgumentList.Add(StereoPairCapture.GrabOption);
                 }
+                if (fallback) xrStart.Environment["CRYSIS2VR_PIMAX_SINGLE_QUAD"]="1";
                 using var session = Process.Start(xrStart) ?? throw new InvalidOperationException("The VR session could not start.");
                 using var output = File.Open(Path.Combine(logs, $"quest-{attempt}.log"), FileMode.Create, FileAccess.Write, FileShare.Read);
                 using var errors = File.Open(Path.Combine(logs, $"quest-{attempt}.err"), FileMode.Create, FileAccess.Write, FileShare.Read);
@@ -295,6 +354,15 @@ internal static unsafe partial class Program
                     session.Kill();
                 session.WaitForExit();
                 Task.WaitAll(stdout, stderr);
+                // Only a renderer that detected PiOpenXR returns these recovery codes.
+                if (!game.HasExited && (fallback || session.ExitCode is RetrySingleMenu or StopRenderer))
+                {
+                    consecutiveFailures = session.ExitCode == 0 ? 0 : consecutiveFailures + 1;
+                    var decision = NextSession(session.ExitCode, fallback, consecutiveFailures);
+                    File.AppendAllText(Path.Combine(logs,"xr-recovery.log"), $"Renderer {attempt} exit={session.ExitCode} decision={decision}"+Environment.NewLine);
+                    if (decision==SessionDecision.Stop) return StopRenderer;
+                    if (decision==SessionDecision.SingleMenu) { fallback=true; continue; }
+                }
                 if (!game.HasExited)
                 {
                     Console.WriteLine("VR session ended. Reconnect the headset to resume.");
@@ -392,6 +460,16 @@ internal static unsafe partial class Program
         }
     }
 
+    private static (int Width, int Height) NgxInputSize((int Width,int Height) target,int mode)
+    {
+        if(target.Width>8192 || target.Height>16384) throw new InvalidOperationException("Stereo target exceeds DX11 limits.");
+        if(mode<=2 || mode==7) return target;
+        double fraction = mode switch { 3=>2.0/3, 4=>0.58, 5=>0.5, 6=>1.0/3, _=>throw new ArgumentOutOfRangeException(nameof(mode)) };
+        // Even dimensions are required for the engine's half-resolution velocity pass.
+        int Scale(int n) => ((int)Math.Round(fraction*n,MidpointRounding.AwayFromZero)+1)&~1;
+        return (Math.Max(512,Scale(target.Width)),Math.Max(384,Scale(target.Height)));
+    }
+
     private static bool CampaignProcessRunning()
     {
         foreach (Process process in Process.GetProcesses())
@@ -402,6 +480,20 @@ internal static unsafe partial class Program
                 string name = process.ProcessName;
                 if (name.Equals("Crysis2", StringComparison.OrdinalIgnoreCase) ||
                     name.Equals("Crysis2VR-Campaign", StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals("C2VR-AA132", StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals("C2VR-AA133", StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals("C2VR-AA137", StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals("C2VR-AA136", StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals("C2VR-AA135", StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals("C2VR-AA134", StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals("C2VR-AA130", StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals("C2VR-AA129", StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals("C2VR-AA124", StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals("C2VR-AA122", StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals("C2VR-AA121", StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals("C2VR-AA12", StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals("C2VR-AA11", StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals("C2VR-NGX", StringComparison.OrdinalIgnoreCase) ||
                     name.Equals("OpenXRPreflight", StringComparison.OrdinalIgnoreCase) ||
                     name.StartsWith("launcher64", StringComparison.OrdinalIgnoreCase))
                     return true;

@@ -92,6 +92,14 @@ internal static unsafe partial class Program
 
     private static int Main(string[] args)
     {
+        if (args.Length == 3 && args[0] == "--review-smaa")
+            return ReviewSmaa(args[1],args[2]);
+        if (args.Length == 2 && args[0] == "--check-private-graphics")
+        {
+            VrSettingsMenu.CheckGraphics(args[1]);
+            return 0;
+        }
+        if (args.Contains("--check-pimax")) return CheckPimax();
         if (args.Contains("--check-render-optics"))
             return CheckRendererOptics();
         if (args.Length == 2 && args[0] == "--check-campaign-movie-in-game")
@@ -115,12 +123,14 @@ internal static unsafe partial class Program
         if (args.Length > 0 && args[0] == "--rifle-support-test")
         {
             RifleSupportGrip.Check();
+            CheckHandCarry();
             RoomScaleMovement.CheckWallContact();
             return 0;
         }
         if (args.Length > 0 && args[0] == "--hand-gesture-test")
         {
             VerifyCampaignHandGestures();
+            VerifyScarabManualReload();
             return 0;
         }
         if (args.Length > 0 && args[0] == "--suit-selector-test")
@@ -131,6 +141,7 @@ internal static unsafe partial class Program
             return QuestMovement.ExerciseSprintInGame();
         if (args.Contains("--check-sprint-and-suit-controls") || args.Contains("--check-sprint-and-kick"))
         {
+            ModuleClicks.Check();
             QuestMovement.VerifySprintAndSuitControls();
             QuestMovement.VerifyButtonRoutes();
             return 0;
@@ -474,7 +485,7 @@ internal static unsafe partial class Program
             info.App.ApiVersion = 1UL << 48;
             var name = System.Text.Encoding.ASCII.GetBytes("Crysis 2 VR preflight");
             name.CopyTo(new Span<byte>(info.App.Name, 128));
-            bool optics = args.Contains("--query-render-optics");
+            bool optics = args.Contains("--query-render-optics") || args.Contains("--pimax-probe");
             bool track = (optics || args.Contains("--track") || args.Contains("--bridge") || args.Contains("--preview") || args.Contains("--gpu-preview") || args.Contains("--eye-bridge") || args.Contains("--projection-preview") || args.Contains("--live-projection"));
             bool touchPlus = track && args.Contains("--quest-movement") && SupportsExtension(TouchPlusExtension);
             nint* extensions = stackalloc nint[2];
@@ -498,6 +509,7 @@ internal static unsafe partial class Program
             Console.WriteLine("OpenXR runtime initialized.");
             SystemInfo systemInfo = new() { Type = 4, FormFactor = 1 };
             Check(xrGetSystem(instance, &systemInfo, out ulong system), "xrGetSystem", instance);
+            ReadRuntime(instance,system);
             Check(xrEnumerateViewConfigurationViews(instance, system, 2, 0, out uint count, null), "Stereo view count", instance);
             if (count != 2) throw new InvalidOperationException($"Expected two stereo views, got {count}.");
             View* views = stackalloc View[2];
@@ -512,7 +524,7 @@ internal static unsafe partial class Program
         catch (Exception error)
         {
             Console.Error.WriteLine(error.Message);
-            return 1;
+            return endFailureCode == 0 ? 1 : endFailureCode;
         }
         finally
         {

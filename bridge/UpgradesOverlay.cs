@@ -51,6 +51,7 @@ internal static unsafe partial class Program
         private const int Width = 1440, Height = 900, FoldX = 744;
         private const float WidthMeters = 1.18f, WeaponWidthMeters = 0.60f;
         private const int NoTarget = -1, ConfirmTarget = -2, CloseTarget = -3;
+        private static readonly Color BadgeText = Color.FromArgb(236, 245, 246);
         private static readonly Color[] Accent =
         {
             Color.FromArgb(104, 202, 239), Color.FromArgb(243, 174, 100),
@@ -89,7 +90,7 @@ internal static unsafe partial class Program
         public void PlaceWeapon(Pose? head, Pose? weaponGrip, WeaponMenuMounts? mounts)
         {
             sectionCount = 0;
-            if (head is Pose eyes && weaponGrip is Pose hand)
+            readoutEye=head; if (head is Pose eyes && weaponGrip is Pose hand)
             {
                 if (splitWeaponMenu)
                     sectionCount = PlaceWeaponSections(eyes, hand, mounts, snapshot, sections);
@@ -167,7 +168,7 @@ internal static unsafe partial class Program
             if (!anchor.HasValue && head is Pose eyes && TryPlaceModulesPanel(eyes, hand, out Pose placed))
             {
                 // Leave the panel at its opening pose so that the same hand can reach it.
-                anchor = placed;
+                readoutEye=eyes; anchor = placed;
                 var toPanel = new Vector3(placed.X - eyes.X, placed.Y - eyes.Y, placed.Z - eyes.Z);
                 moduleWidth = ModulesPanelWidth(toPanel.Length());
             }
@@ -209,6 +210,7 @@ internal static unsafe partial class Program
             else if (hover >= 0)
             {
                 selected = hover;
+                if(!snapshot.IsWeapon)inspected=snapshot.Rows[hover].Id;
                 if (snapshot.Rows[hover].Owned) command = new UpgradeCommand(hover, 1);
             }
             if (command != null)
@@ -235,6 +237,7 @@ internal static unsafe partial class Program
             {
                 using var art = DrawMenu(snapshot, hover, selected, language);
                 menuTexture.Upload(art);
+                if(nativePimax) ++artVersion;
                 weaponArt?.Dispose();
                 weaponArt = menuTexture.CopyUploadBitmap();
                 menuDepthPainter?.InvalidateArt();
@@ -245,6 +248,12 @@ internal static unsafe partial class Program
             if (bridge.Publish(snapshot, command, now)) command = null;
             if (!bridge.StockHidden) return 0;
 
+            int result=PrepareMenuOnly(space,layers,menuHand,eyes,sceneDepth);
+            return WithDetails(result,space,layers,language);
+        }
+
+        private int PrepareMenuOnly(nint space,Quad* layers,RenderedMenuHand? menuHand,ProjectionView* eyes,WeaponMenuSceneDepth sceneDepth)
+        {
             if (eyes != null)
             {
                 if (PrepareSceneDepth(space, layers, sceneDepth, eyes)) return sectionCount * 2;
@@ -255,7 +264,7 @@ internal static unsafe partial class Program
                 }
             }
 
-            for (int i = 0; i < sectionCount; i++) layers[i] = PlaceSection(space, sections[i]);
+            for (int i = 0; i < sectionCount; i++) layers[i] = nativePimax ? PlaceTile(space,i,0,null) : PlaceSection(space, sections[i]);
             if (pointer is not MenuHit hit) return sectionCount;
             layers[sectionCount] = PlaceCursor(space, hit);
             return sectionCount + 1;
@@ -412,6 +421,7 @@ internal static unsafe partial class Program
             bridge.Clear();
             snapshot = null;
             anchor = null;
+            inspected=null; detailKey=default;
             pointer = null;
             hover = selected = NoTarget;
             command = null;
@@ -658,7 +668,7 @@ internal static unsafe partial class Program
             using var rowText = new Font("Bahnschrift SemiCondensed", 32, FontStyle.Regular, GraphicsUnit.Pixel);
             using var compactText = new Font("Bahnschrift SemiCondensed", 26, FontStyle.Regular, GraphicsUnit.Pixel);
             using var rowData = new Font("Bahnschrift", 28, FontStyle.Bold, GraphicsUnit.Pixel);
-            using var light = new SolidBrush(Color.FromArgb(236, 245, 246));
+            using var light = new SolidBrush(BadgeText);
             var mint = Color.FromArgb(177, 225, 193);
             using var meter = new SolidBrush(mint);
             using var center = new StringFormat
@@ -771,6 +781,218 @@ internal static unsafe partial class Program
             _ => System.Text.RegularExpressions.Regex.Replace(row.Id, "([a-z])([A-Z])", "$1 $2")
         };
 
+        private VrQuadTexture details;
+        private (UpgradeSnapshot State,int Row,VrLanguage Language) detailKey;
+        private string inspected;
+        private const int CardW=576,CardH=720;
+        private int WithDetails(int count,nint space,Quad* layers,VrLanguage language)
+        {
+            if(count>=MaxOverlayLayers || sectionCount==0) return count;
+            int row=-1;
+            if(snapshot.IsWeapon) {
+                if(snapshot.Ratings==null || snapshot.Model.Length==0)return count;
+            } else {
+                row=hover>=0 ? hover : Array.FindIndex(snapshot.Rows,r=>r.Id==inspected);
+                if(row<0 || string.IsNullOrWhiteSpace(snapshot.Rows[row].Info))return count;
+            }
+            var key=(snapshot,row,language);
+            if(detailKey!=key){
+                using var bitmap=DrawReadout(snapshot,row,language);
+                details??=new VrQuadTexture(instance,session,context,CardW,CardH);
+                details.Upload(bitmap);
+                detailKey=key;
+            }
+            if(readoutEye is not Pose eye || !ReadoutPose(eye,Sections,snapshot.IsWeapon,out var pose,out float width))return count;
+            layers[count]=details.Place(space,pose,width,width*CardH/CardW);
+            return count+1;
+        }
+
+        private Pose? readoutEye;
+        // Use the outermost visible corner, even when the attachment cards fold.
+        // Only yaw follows the menu. Both display axes stay independent of gun roll.
+        private static bool ReadoutPose(Pose eye,ReadOnlySpan<MenuSection> panels,bool weapon,out Pose pose,out float width)
+        {
+            pose=default; width=0;
+            if(panels.IsEmpty)return false;
+            var origin=new Vector3(eye.X,eye.Y,eye.Z);
+            var mean=Vector3.Zero;
+            foreach(var s in panels)mean+=new Vector3(s.Pose.X,s.Pose.Y,s.Pose.Z)-origin;
+            mean/=panels.Length;
+            float depth=new Vector2(mean.X,mean.Z).Length();
+            if(!(depth>0.12f))return false;
+            var ahead=new Vector3(mean.X,0,mean.Z)/depth;
+            var right=Vector3.Cross(ahead,Vector3.UnitY);
+            float side=weapon?-1:1, edge=0;
+            foreach(var s in panels)
+                for(int i=0;i<4;i++){
+                    var corner=s.Pose;
+                    OffsetPanel(ref corner,new Vector3((i%2-.5f)*s.Width,(i/2-.5f)*s.Height,0));
+                    var delta=new Vector3(corner.X,corner.Y,corner.Z)-origin;
+                    edge=Math.Max(edge,MathF.Atan2(side*Vector3.Dot(delta,right),Vector3.Dot(delta,ahead)));
+                }
+            width=depth*(weapon?.35f:.43f);
+            float angle=side*(edge+0.035f+MathF.Atan(.5f*width/depth));
+            var center=origin+depth*(MathF.Cos(angle)*ahead+MathF.Sin(angle)*right);
+            if(!FaceMenuTowardHead(eye,center,out pose))return false;
+            pose.Y+=mean.Y;
+            return true;
+        }
+
+        // The installed game's Scaleform library supplies the vectors. Only the
+        // known library has this shape table. Other revisions keep text-only UI.
+        internal static class ModuleArt
+        {
+            private static readonly Dictionary<string,int> ids=new(StringComparer.OrdinalIgnoreCase){
+                ["Stamp"]=5,["Mobility"]=17,["SilentFeet"]=29,["Phantom"]=35,
+                ["CloakAwareness"]=53,["Tracker"]=65,["ThreatDetector"]=83,["ProximityAlarm"]=89,
+                ["Regen"]=101,["ArmorEfficiency"]=107,["Deflection"]=151
+            };
+            private static Dictionary<int,GraphicsPath> shapes=new();
+            internal static void Load(byte[] bytes)
+            {
+                if(shapes.Count!=0 || Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes))!=
+                    "D320DEBB233C88B9D7527727564E043D3CB581976A237740076CAD91DD6892B2")return;
+                using var compressed=new MemoryStream(bytes,8,bytes.Length-8);
+                using var stream=new System.IO.Compression.ZLibStream(compressed,System.IO.Compression.CompressionMode.Decompress);
+                using var expanded=new MemoryStream();
+                stream.CopyTo(expanded);
+                byte[] data=expanded.ToArray();
+                var result=new Dictionary<int,GraphicsPath>();
+                for(int i=4+(5+4*(data[0]>>3)+7)/8;i+2<=data.Length;){
+                    int tag=BitConverter.ToUInt16(data,i);i+=2;
+                    int size=tag&63;
+                    if(size==63){size=BitConverter.ToInt32(data,i);i+=4;}
+                    if((tag>>6)==2){
+                        int id=BitConverter.ToUInt16(data,i);
+                        if(ids.ContainsValue(id))result[id]=Decode(data,i+2);
+                    }
+                    i+=size;
+                }
+                shapes=result;
+            }
+            // DefineShape, single flat fill, straight and quadratic edges.
+            private static GraphicsPath Decode(byte[] data,int start){
+                int bit=start*8;
+                int Bits(int count,bool signed=false){
+                    int n=0;
+                    for(int i=0;i<count;i++,bit++)n=n*2+((data[bit/8]>>(7-bit%8))&1);
+                    return signed && count>0 && n>=(1<<(count-1))?n-(1<<count):n;
+                }
+                int bounds=Bits(5);bit=((bit+4*bounds+7)/8+6)*8;
+                int fills=Bits(4),lines=Bits(4);
+                var path=new GraphicsPath(FillMode.Alternate);
+                PointF pt=default;
+                while(true){
+                    if(Bits(1)==0){
+                        int flags=Bits(5);
+                        if(flags==0)break;
+                        if((flags&1)!=0){int m=Bits(5);pt=new PointF(Bits(m,true),Bits(m,true));path.StartFigure();}
+                        if((flags&2)!=0)Bits(fills);
+                        if((flags&4)!=0)Bits(fills);
+                        if((flags&8)!=0)Bits(lines);
+                        if((flags&16)!=0)break;
+                        continue;
+                    }
+                    bool straight=Bits(1)!=0;
+                    int n=Bits(4)+2;
+                    if(straight){
+                        bool both=Bits(1)!=0,vertical=!both && Bits(1)!=0;
+                        var next=new PointF(pt.X+(vertical?0:Bits(n,true)),pt.Y+(both||vertical?Bits(n,true):0));
+                        path.AddLine(pt,next);pt=next;
+                    }else{
+                        var c=new PointF(pt.X+Bits(n,true),pt.Y+Bits(n,true));
+                        var next=new PointF(c.X+Bits(n,true),c.Y+Bits(n,true));
+                        path.AddBezier(pt,new PointF((pt.X+2*c.X)/3,(pt.Y+2*c.Y)/3),
+                            new PointF((next.X+2*c.X)/3,(next.Y+2*c.Y)/3),next);
+                        pt=next;
+                    }
+                }
+                return path;
+            }
+            internal static bool Draw(Graphics g,string name,Brush ink,RectangleF box){
+                if(!ids.TryGetValue(name,out int id)||!shapes.TryGetValue(id,out var path))return false;
+                var b=path.GetBounds();
+                float scale=Math.Min(box.Width/b.Width,box.Height/b.Height);
+                var saved=g.Save();
+                g.TranslateTransform(box.X+box.Width/2,box.Y+box.Height/2);
+                g.ScaleTransform(scale,scale);
+                g.TranslateTransform(-b.X-b.Width/2,-b.Y-b.Height/2);
+                g.FillPath(ink,path);
+                g.Restore(saved);
+                return true;
+            }
+        }
+
+        private static Bitmap DrawReadout(UpgradeSnapshot state,int row,VrLanguage language)
+        {
+            bool weapon=state.IsWeapon;
+            var image=new Bitmap(CardW,CardH,PixelFormat.Format32bppArgb);
+            using var g=Graphics.FromImage(image);
+            g.SmoothingMode=SmoothingMode.AntiAlias;
+            g.TextRenderingHint=TextRenderingHint.AntiAliasGridFit;
+            var heading=weapon ? Color.FromArgb(158,213,188) : Accent[state.Rows[row].Slot];
+            using var titleInk=new SolidBrush(heading);
+            using var ink=new SolidBrush(BadgeText);
+            using var shadow=new SolidBrush(Color.FromArgb(190,0,14,15));
+            using var rail=new Pen(weapon ? heading : BadgeText,4);
+            using var shade=new Pen(shadow.Color,6);
+            string title=weapon?state.Model:state.Rows[row].Label;
+            if(weapon && state.Rows.Any(r=>r.Equipped && r.Id=="Reflex") && !title.StartsWith("Reflex ",StringComparison.OrdinalIgnoreCase))
+                title="REFLEX "+title;
+            string body=(weapon?state.Overview:state.Rows[row].Info)??"";
+            body=body.Replace("\\n","\n").Replace("\r","").Trim();
+            using var agency=new Font("Agency FB",44,FontStyle.Bold,GraphicsUnit.Pixel);
+            bool match=agency.Name=="Agency FB";
+            void Text(string value,float y,int w,int h,int size,bool wrap=false,bool header=false){
+                if(string.IsNullOrWhiteSpace(value))return;
+                bool narrow=match && !value.Any(c=>c>=0x400);
+                for(int px=size;px>=15;px--){
+                    using var f=new Font(narrow?"Agency FB":"Bahnschrift Condensed",px,FontStyle.Bold,GraphicsUnit.Pixel);
+                    var measured=wrap?g.MeasureString(value,f,w):g.MeasureString(value,f);
+                    if(px>15 && (measured.Width>w || measured.Height>h))continue;
+                    float baseline=y+(h-measured.Height)*.5f;
+                    g.DrawString(value,f,shadow,new RectangleF(46,baseline+3,w,h+4));
+                    g.DrawString(value,f,header ? titleInk : ink,new RectangleF(44,baseline,w,h+4));
+                    break;
+                }
+            }
+            int moduleHeight=0;
+            if(!weapon){
+                using var description=new Font(match && !body.Any(c=>c>=0x400)?"Agency FB":"Bahnschrift Condensed",38,FontStyle.Bold,GraphicsUnit.Pixel);
+                moduleHeight=Math.Clamp((int)Math.Ceiling(g.MeasureString(body,description,524).Height)+4,56,320);
+            }
+            int top=weapon?18:(CardH-moduleHeight-100)/2, bottom=weapon?701:CardH-top;
+            g.DrawLine(shade,40,top+2,40,bottom+2);
+            g.DrawLine(rail,38,top,38,bottom);
+            g.FillPolygon(weapon ? titleInk : ink,new PointF[]{new(16,top),new(40,top),new(40,top+74),new(16,top+51)});
+            bool icon=!weapon && ModuleArt.Draw(g,state.Rows[row].Id,titleInk,new RectangleF(48,top,70,70));
+            if(icon)g.TranslateTransform(84,0);
+            Text(title.ToUpperInvariant(),top-6,icon?442:526,68,53,header:true);
+            if(icon)g.ResetTransform();
+            if(!weapon){
+                Text(body,top+82,524,moduleHeight,38,true);
+                return image;
+            }
+            var lines=body.Split('\n',StringSplitOptions.TrimEntries|StringSplitOptions.RemoveEmptyEntries);
+            int step=278/Math.Max(5,lines.Length);
+            for(int i=0;i<lines.Length;i++)Text(lines[i],92+i*step,526,step,46);
+            string[] labels=language==VrLanguage.Russian ?
+                new[]{"ТОЧНОСТЬ","ТЕМП ОГНЯ","МОБИЛЬНОСТЬ","УРОН","ДАЛЬНОСТЬ"} :
+                new[]{"ACCURACY","RATE OF FIRE","MOBILITY","DAMAGE","RANGE"};
+            int[] order={1,3,4,0,2};
+            using var off=new SolidBrush(Color.FromArgb(90,BadgeText));
+            for(int i=0;i<5;i++){
+                int y=397+57*i;
+                Text(labels[i],y-3,321,56,45);
+                for(int j=0;j<10;j++){
+                    int x=390+17*j;
+                    g.FillRectangle(shadow,x+1,y+12,9,34);
+                    g.FillRectangle(j<state.Ratings[order[i]]?ink:off,x,y+10,9,34);
+                }
+            }
+            return image;
+        }
+
         private static void DrawStrip(Graphics graphics, RectangleF bounds, Color accent, bool active)
         {
             using var fill = MenuPanelFill(bounds, accent, active);
@@ -800,10 +1022,17 @@ internal static unsafe partial class Program
 
         public void Dispose()
         {
+            details?.Dispose();
             DisposeHandDepth();
+            foreach(var tile in tiles)tile.Dispose();
             bridge.Dispose();
             cursorTexture.Dispose();
             menuTexture.Dispose();
         }
     }
 }
+
+
+
+
+

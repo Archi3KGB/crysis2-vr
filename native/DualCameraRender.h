@@ -27,6 +27,7 @@ static unsigned int g_dualNoPresent;
 static unsigned int g_dualCulledEyes[2];
 
 #include "RenderVisibilityTrace.h"
+#include "VisorSurface.inl"
 #include "RenderLabCVars.h"
 
 static bool g_benchmarkFrames;
@@ -93,7 +94,8 @@ static bool CopyDualEye(void* chain, int pass)
             // OpenXR's existing bridge reads the packed right eye first, then the left eye.
             const bool leftEye = pass != 0 && ((pass == 1) != g_dualRightFirst);
             const UINT x = leftEye ? desc.width : 0;
-            copy(g_stereoFrameContext, g_stereoFrameTexture, 0, x, 0, 0, source, 0, NULL);
+            void* presented=pass && visorCtx ? VisorCopy(source,leftEye,desc.width,desc.height,desc.format) : source;
+            copy(g_stereoFrameContext, g_stereoFrameTexture, 0, x, 0, 0, presented, 0, NULL);
             if (pass == 0)
                 copy(g_stereoFrameContext, g_stereoFrameTexture, 0, desc.width, 0, 0, source, 0, NULL);
             const bool publish = pass != 1;
@@ -229,6 +231,15 @@ static void RenderDualCameras(void* system)
         g_dualRender(system);
         return;
     }
+        float adjusted[2][16];
+    if(scripted && !scope && !vehicle){
+        memcpy(adjusted[0],left,16*sizeof(float));memcpy(adjusted[1],right,16*sizeof(float));
+        for(int k=3;k<12;k+=4){
+            float mid=(left[k]+right[k])*.5f;
+            adjusted[0][k]-=mid;adjusted[1][k]-=mid;
+        }
+        left=adjusted[0];right=adjusted[1];
+    }
     memcpy(base, camera, sizeof(base));
     if (!scope && !scripted)
     {
@@ -245,7 +256,7 @@ static void RenderDualCameras(void* system)
     g_dualFirstCopied = false;
     PollRenderLabCVars();
     CheckVisibilityVariables();
-    BeginVisibilityPair();
+    BeginVisibilityPair(); StartSurface(visorEnabled);
     // In same-camera QA the left pose stays fixed when reversing the output order.
     const bool useRightCamera = g_dualRightFirst && !g_dualSameCamera;
     DrawDualCameraEye(system, camera, base, useRightCamera ? right : left, useRightCamera ? 1 : 0, zoom, scope, scripted, vehicle);
@@ -365,6 +376,7 @@ static void StopRenderExperiment()
         const int length = sprintf(message, "Paired completions skipped %u caller RenderEnd calls.\n", g_dualSuppressedEnds);
         AppendTextFile("dual-camera.txt", message, (unsigned long)length);
     }
-    FinishVisibilityTrace();
+    EndSurface(); FinishVisibilityTrace();
     FinishRenderBenchmark();
 }
+

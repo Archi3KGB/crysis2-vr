@@ -1,3 +1,4 @@
+using System.Numerics;
 using System.Runtime.InteropServices;
 
 internal static unsafe partial class Program
@@ -57,7 +58,7 @@ internal static unsafe partial class Program
             if (gpuCapture ? candidate is 91 or 87 : candidate is 29 or 91 or 28 or 87) { format = candidate; break; }
         }
         if (format == 0) throw new InvalidOperationException("No supported 8-bit color swapchain format.");
-        SwapchainInfo info = new() { Type = 9, Usage = 0x10, Format = format, Samples = 1, Width = width, Height = height, Faces = 1, ArraySize = 1, Mips = 1 };
+        SwapchainInfo info = new() { Type = 9, Usage = ImageUsage, Format = format, Samples = 1, Width = width, Height = height, Faces = 1, ArraySize = 1, Mips = 1 };
         Console.WriteLine($"Trying DXGI format {format}, {width} x {height}.");
         Check(xrCreateSwapchain(session, &info, out nint swapchain), "xrCreateSwapchain", instance);
         Console.WriteLine($"Test swapchain created at {width} x {height}, DXGI format {format}.");
@@ -134,8 +135,21 @@ internal static unsafe partial class Program
             SessionInfo info = new() { Type = 8, Next = (nint)(&binding), System = system };
             Check(xrCreateSession(instance, &info, out session), "xrCreateSession using default D3D11 adapter", instance);
             string[] options = Environment.GetCommandLineArgs();
+            using var limit = nativePimax && maxLayers < 13 ? new LayerMixer(instance,device,context) : null;
+            if (options.Contains("--pimax-probe"))
+            {
+                if (!nativePimax) throw new InvalidOperationException("Probe requires native Pimax OpenXR.");
+                local = CreateSpace(instance, session, 2);
+                head = CreateSpace(instance, session, 1);
+                return ProbePimax(instance, session, context, local, head, options);
+            }
             if (options.Contains("--query-render-optics"))
                 return QueryRendererTarget(instance, system, session, views, options);
+            if (Array.IndexOf(options,"--review-smaa-xr") is int replay && replay>=0 && replay+1<options.Length)
+            {
+                local = CreateSpace(instance,session,2);
+                return ReviewSmaaXr(instance,session,device,context,local,options[replay+1]);
+            }
             using var gpuCapture = options.Contains("--gpu-preview") ? new GpuTestPadCapture(device) : null;
             using var capture = gpuCapture == null && options.Contains("--preview") ? new TestPadCapture() : null;
             swapchain = CreateTestSwapchain(instance, session,
@@ -158,7 +172,7 @@ internal static unsafe partial class Program
             using var rifle = suitSelector && options.Contains("--rifle-prototype") ? new RiflePosePublisher() : null;
             using var movement = questMovement ? new QuestMovement(instance, session, suitSelector,
                 upgradePointer || rifle != null, rifle != null, touchPlus) : null;
-            using var suitOverlay = suitSelector ? new SuitSelectorOverlay(instance, session, context) : null;
+            SuitSelectorOverlay suitOverlay = null;
             XrSystemProperties properties = new() { Type = 5 };
             bool splitWeaponMenu = upgradePointer &&
                 xrGetSystemProperties(instance, system, &properties) == 0 &&
@@ -166,7 +180,9 @@ internal static unsafe partial class Program
             using var upgrades = upgradePointer ? new UpgradesOverlay(instance, session, device, context, splitWeaponMenu) : null;
             using var hud = hudLog >= 0 && hudLog + 1 < options.Length ? new CampaignHudState(options[hudLog + 1], options.Contains("--campaign-session")) : null;
             using var pause = upgradePointer ? new PauseOverlay(instance, session, context,
-                Path.Combine(Path.GetDirectoryName(Path.GetFullPath(options[hudLog + 1]))!, "vr-settings.json")) : null;
+                Path.Combine(hudLog >= 0 && hudLog + 1 < options.Length
+                    ? Path.GetDirectoryName(Path.GetFullPath(options[hudLog + 1]))!
+                    : Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "game")), "vr-settings.json")) : null;
             using var campaignInterface = upgradePointer && options.Contains("--campaign-interface")
                 ? new CampaignInterfaceOverlay(instance, session, context, options.Contains("--sharp-visor")) : null;
             if (pause != null)
@@ -199,6 +215,9 @@ internal static unsafe partial class Program
         GameProjection projection, QuestMovement movement, CampaignHudState hud, SuitSelectorOverlay suitOverlay, UpgradesOverlay upgrades, PauseOverlay pause, RiflePosePublisher rifle, CampaignInterfaceOverlay campaignInterface, RenderLab lab)
     {
         using var bridge = Environment.GetCommandLineArgs().Contains("--bridge") ? new TestPadPoseBridge() : null;
+        if (!int.TryParse(Environment.GetEnvironmentVariable("C2VR_LAUNCH_AA"), out int launchAa))
+            launchAa = pause?.Fit.AntiAliasing ?? 0;
+        Console.WriteLine($"Active AA mode {launchAa}, sharpening {pause?.Fit.Sharpness}%");
         // Projection owns the eye pose keys used to match the game's rendered frames.
         using var eyeBridge = projection == null && Environment.GetCommandLineArgs().Contains("--eye-bridge")
             ? new TestPadEyeBridge() : null;
@@ -208,6 +227,7 @@ internal static unsafe partial class Program
         Quad* overlay = stackalloc Quad[UpgradesOverlay.MaxOverlayLayers];
         float[] rifleMatrix = rifle == null ? null : new float[12];
         float[] handPoses = rifle == null ? null : new float[14];
+        float[] inventoryTransforms = rifle == null ? null : new float[48];
         ProjectionView* projectionViews = stackalloc ProjectionView[2];
         nint* projectionLayers = stackalloc nint[1 + UpgradesOverlay.MaxOverlayLayers];
         projectionLayers[0] = (nint)(&projectionLayer);
@@ -251,6 +271,7 @@ internal static unsafe partial class Program
             uint.TryParse(options[pidOption + 1], out gamePid);
         if (campaignSession && (gamePid == 0 || gamePid > int.MaxValue))
             throw new ArgumentException("Campaign projection needs the game process ID.");
+        using var liveAA = campaignSession && pause!=null ? new LiveAA(gamePid,launchAa) : null;
         using var campaignGame = campaignSession ? System.Diagnostics.Process.GetProcessById((int)gamePid) : null;
         bool? gameForeground = null;
         var lookTutorial = new CampaignLookTutorial();
@@ -323,6 +344,7 @@ internal static unsafe partial class Program
             }
             hud?.Poll();
             VrLanguage language = hud?.Language ?? VrLanguage.English;
+            liveAA?.Tick(pause,language);
             bool playingVideo = hud?.VideoPlaying == true;
             bool flatGameImage = campaignSession && projection.FlatImage;
             bool flatMenu = flatGameImage && !playingVideo;
@@ -341,7 +363,7 @@ internal static unsafe partial class Program
             if (begun < 0) Check(begun, "xrBeginFrame", instance);
             bool prepared = false, projectionPrepared = false, scopePrepared = false, cinemaPrepared = false;
             int overlayLayers = 0, immersiveScopeLayers = 0;
-            bool immersiveScopePrepared = false;
+            bool immersiveScopePrepared = false, menuPrepared = false;
             uint opticLayer = 0;
             bool campaignUiFrame = false, campaignUiShown = false, wristUiShown = false;
             try
@@ -370,9 +392,9 @@ internal static unsafe partial class Program
                     physicalCrouch.Update(pause.Fit, floorEye, rifle.ReadStance(now),
                         inputFocused && !menuOpen && !inVehicle && (!sequencePose || crouchPrompt), now);
                     projection.SetStanceLift(physicalCrouch.CameraLift);
-                    roomScale.Enabled = inputFocused && !flatScene && !sequencePose && hud?.ScriptedCamera != true && !menuOpen && !inVehicle && !pause.Fit.Seated;
+                    roomScale.Enabled = inputFocused && !flatScene && !sequencePose && hud?.ScriptedCamera != true && !menuOpen && !inVehicle && (!pause.Fit.Seated || rifle.GuidedSwarm(now));
                     roomScale.SuspendRequests = physicalCrouch.IsSquatting;
-                    roomScale.FollowWalking = pause.Fit.RoomScaleWalking;
+                    roomScale.FollowWalking = !pause.Fit.Seated && pause.Fit.RoomScaleWalking;
                     if (turnControl != null && now >= nextTurnControlCheck)
                     {
                         nextTurnControlCheck = now + 250;
@@ -389,7 +411,7 @@ internal static unsafe partial class Program
                     projection.RoomTurnCameraYaw = sequencePose ? null : roomScale.CameraYawForPose(now);
                 }
                 System.Numerics.Vector2? movementHeading = menuOpen || projection == null ? System.Numerics.Vector2.UnitY : null;
-                if (focused && (bridge != null || preview != null || eyeBridge != null || projection != null))
+                if ((focused || (nativePimax && flatMenu && frame.ShouldRender!=0 && !exitRequested)) && (bridge != null || preview != null || eyeBridge != null || projection != null))
                 {
                     Location tracked = new() { Type = 42 };
                     Check(xrLocateSpace(head, local, frame.DisplayTime, &tracked), "Bridge pose", instance);
@@ -407,6 +429,7 @@ internal static unsafe partial class Program
                             if (count == 2 && (state.Flags & 15) == 15)
                             {
                                 stereoEyesLocated = true;
+                                if(rifle!=null) projection?.PairWithHands();
                                 projection?.Update(p, bridgeEyes, frame.ShouldRender != 0 ? frame.DisplayTime : 0);
                                 if (!menuOpen) movementHeading = projection?.MovementHeading ?? movementHeading;
                                 eyeBridge?.Publish(p, bridgeEyes);
@@ -422,14 +445,30 @@ internal static unsafe partial class Program
                 bool upgradePointer = upgrades?.Begin(hud?.UpgradesOpen == true, inputFocused, now) == true;
                 bool modulesOpen = hud?.UpgradesOpen == true && upgrades?.IsWeapon != true;
                 bool tutorialModules = modulesOpen && sequencePose;
-                bool pausePointer = pause?.Begin((hud?.PauseOpen == true && !flatScene) || flatMenu, inputFocused,
+                bool pausePointer = pause?.Begin((hud?.PauseOpen == true && !flatScene) || flatMenu, inputFocused || (nativePimax && flatMenu && frame.ShouldRender!=0 && !exitRequested),
                     frame.ShouldRender != 0 && projection.Submitted > 0, trackedHead, now, language, atTitle:flatMenu) == true;
                 bool nativeTitle=pause?.NativeTitleSurface==true;
+                if(movement!=null){
+                    if(inputFocused && hud!=null)movement.PanelFeedback(hud.PanelAck,hud.PanelSide,now,pause?.Fit?.Haptics??0);
+                    movement.CellDesk=!inVehicle && !sequencePose && !flatScene && hud?.CellReady(now,activePrompt)==true;
+                    movement.Swimming=hud?.IsSwimming(now)==true;
+                    movement.WaterDepth=hud?.WaterDepth??0;
+                }
                 movement?.Poll(inputFocused && !playingVideo, movementHeading, local, frame.DisplayTime, trackedHead, menuOpen,
                     hud?.UpgradesOpen == true, upgradePointer, pausePointer || nativeTitle, pause?.ResumeRequested(now) == true,
                     rifle, physicalCrouch, roomScale, upgradePointer && upgrades.IsWeapon, pause?.MeasuringReach(now) == true,
                     projection?.BodyHeading, pause?.Fit, vehicleSeat, activePrompt, sequencePose && !menuOpen, tutorialModules,
-                    campaignInterface?.VisorActive(now) == true);
+                    campaignInterface?.VisorActive(now) == true,
+                    gameplayPause: hud?.PauseOpen == true && !flatScene && !sequencePose && !inVehicle && !hud.Intro,
+                    sceneRevision: hud?.SceneRevision ?? 0,
+                    renderable: frame.ShouldRender != 0 && !flatScene && !sequencePose && !inVehicle,
+                    // The campaign locks character movement during the Modules lesson.
+                    // Preserve click history for that prompt and panel only.
+                    tutorialClickFrame: frame.ShouldRender != 0 && !flatScene && !inVehicle && sequencePose &&
+                        (tutorialModules || (!menuOpen && (activePrompt == CampaignPrompt.SuitModules || activePrompt is CampaignPrompt.Nanovision or CampaignPrompt.VisionOff))),
+                    // The submarine is playable in Intro. Keep the same owner while a held
+                    // Use prompt fades. CampaignUse filters eligible prompts and window focus.
+                    usePid: campaignSession && !flatScene && frame.ShouldRender != 0 ? gamePid : 0);
                 if (movement?.NativeMenuBack == true)
                 {
                     if (nativeTitle) nativeMenuPointer.Back(gamePid);
@@ -494,16 +533,27 @@ internal static unsafe partial class Program
                     bool trackHands = trackedHead.HasValue && heldRight is Pose rightHand && heldLeft is Pose leftHand &&
                         projection.TryHandPose(rifleHead, rightHand, handPoses.AsSpan(0, 7)) &&
                         projection.TryHandPose(rifleHead, leftHand, handPoses.AsSpan(7, 7));
+                    InventoryProps props = inputFocused && trackedHead.HasValue && !menuOpen && !flatScene &&
+                        !sequencePose && !inVehicle ? movement.WorldInventoryProps(now) : default;
+                    uint inventoryMask = WriteInventoryTransforms(projection, rifleHead, props, inventoryTransforms);
                     rifle.Write(trackRifle ? rifleMatrix : null, trackHands ? handPoses : null,
                         trackWeaponSetup || modulesOpen ? 0u : movement.SupportedWeapon,
                         menuRight.Squeeze, menuLeft.Squeeze,
                         pause?.Fit.ScaledArmReachCm ?? 0, trackHands ? projection.ArmHeadOffset(rifleHead) : null,
-                        pause?.Fit.CharacterSize ?? 0, holdingGrenade: !modulesOpen && !trackWeaponSetup && movement.HoldingGrenade,
+                        pause?.Fit.CharacterSize ?? 0, holdingGrenade: trackHands && !menuOpen && !modulesOpen && !trackWeaponSetup && movement.HoldingGrenade,
                         roomTurnCameraYaw: projection.RoomTurnCameraYaw, showFullBody: pause?.Fit.ShowFullBody ?? false,
                         rightFingers: menuRight.Fingers, leftFingers: menuLeft.Fingers,
                         standingEyeCm: pause?.Fit.StandingEyeCm ?? 0, menuPointing: upgradePointer && trackHands,
-                        leftSalute: trackHands && movement.LeftSalute);
+                        leftSalute: trackHands && movement.LeftSalute, scarabManualReload: pause?.Fit.ScarabManualReload == true,
+                        reload: movement.ManualReloadCommand, inventoryTransforms: inventoryTransforms, inventoryMask: inventoryMask,
+                        droppedItem: props.DroppedItem, heldItem: props.HeldItem, boltProgress: movement.ManualBoltProgress,
+                        boltGripItem: movement.ManualBoltGripItem,
+                        leftPinch: inputFocused && !menuOpen && !trackWeaponSetup && !modulesOpen &&
+                            !sequencePose && !flatScene && !inVehicle && movement.LeftPinchPose,
+                        freeRightHand: keepGameplayPose && !menuOpen && movement.RightHandFree,
+                        releaseItem: keepGameplayPose && !menuOpen ? movement.ReleaseItem : 0u);
                 }
+                projection?.FlushEyes();
                 ScopeMount? candidateOptic = rifle?.ReadScopeMount(Environment.TickCount64);
                 if (scopeFade != null && rifle != null && projection != null)
                 {
@@ -516,6 +566,10 @@ internal static unsafe partial class Program
                 if (frame.ShouldRender != 0 && projection != null)
                 {
                     projection.EnableSharpening = pause?.Fit.SceneSharpening != false;
+                    projection.VisorTime = hud?.VisorTime ?? -1f;
+                    projection.EnableSmaa = (liveAA?.Active ?? launchAa) == 1;
+                    projection.Sharpness = pause?.Fit.Sharpness ?? 100;
+                    projection.IsTemporalAA = (liveAA?.Active ?? launchAa) >= 2;
                     projection.ScopeZoomHeld = movement?.WeaponZoomHeld == true;
                     projection.ObserveGrabForCapture(rifle?.ReadHeldGrab(now) ?? 0, now);
                     projectionPrepared = projection.Prepare(local, &projectionLayer, projectionViews,
@@ -540,10 +594,17 @@ internal static unsafe partial class Program
                         {
                             projection.PrepareCinema(local, trackedHead.Value, quads, fromStereo:!projection.FlatImage,nativeMenu:nativeTitle);
                             cinemaPrepared = true;
-                            if (nativeTitle && movement!=null)
-                                nativeMenuPointer.Update(gamePid,movement.RightAim is Pose ray ? projection.DesktopMenuPoint(quads[0],ray) : null,movement.MenuTrigger);
-                            if (pausePointer && !playingVideo)
-                                overlayLayers = pause.Prepare(local, overlay, now, language);
+                            if (nativeTitle && movement != null)
+                            {
+                                Quad panel = quads[0];
+                                Vector2? hit = movement.RightAim is Pose ray
+                                    ? PointAtPanel(panel.Pose, ray, panel.Width, panel.Height, out _) : null;
+                                Vector2? target = hit is Vector2 point ? projection.DesktopMenuPoint(panel, point) : null;
+                                if (nativeMenuPointer.Update(gamePid, target, movement.MenuTrigger) && hit is Vector2 cursor)
+                                    overlay[overlayLayers++] = pause.PrepareNativePointer(local, panel, cursor);
+                            }
+                            else if (pausePointer && !playingVideo)
+                                { overlayLayers = pause.Prepare(local, overlay, now, language); menuPrepared = overlayLayers > 0; }
                             else if (inputFocused && hud?.Intro == true && hud.MinimalHud && campaignInterface != null)
                             {
                                 campaignUiFrame = true;
@@ -556,7 +617,7 @@ internal static unsafe partial class Program
                     else if (hud?.VideoPlaying == true)
                         projectionPrepared = false;
                     else if (projectionPrepared && pausePointer)
-                        overlayLayers = pause.Prepare(local, overlay, now, language);
+                        { overlayLayers = pause.Prepare(local, overlay, now, language); menuPrepared = overlayLayers > 0; }
                     else if (projectionPrepared && projection.ScopeImage)
                     {
                         projectionPrepared = trackedHead.HasValue && (rifle != null || projection.VirtualHeadsetObserver);
@@ -575,22 +636,19 @@ internal static unsafe partial class Program
                         overlayLayers = 1;
                         opticLayer = scopeMount.Kind;
                     }
-                    else if (projectionPrepared && suitOverlay != null && movement?.SuitPanelRotation is { } suitHeading &&
-                        SuitSelectorOverlay.TryPlaceOverHand(movement.VisualLeftGrip, suitHeading,
-                            pause?.Fit.SuitSelectorRaiseCm ?? 0, out Pose suitPose))
-                    {
-                        suitOverlay.Prepare(local, suitPose, movement.HighlightedSuitChoice, overlay, language,
-                            movement.SuitConfirmationElapsed(now));
-                        overlayLayers = 1;
-                    }
                     else if (projectionPrepared && inputFocused && campaignInterface != null)
                     {
                         campaignUiFrame = true;
                         bool promptOnly = hud?.CampaignOpen != true || hud.Intro;
                         var forearm = promptOnly || movement?.LeftGrip.HasValue != true ? null : projection.PresentedForearm;
+                        campaignInterface.AmmoForDisplay=movement?.WristFeed;
                         overlayLayers = campaignInterface.Prepare(head, local, projection.PresentedLeftView, forearm,
                             overlay, vehicleSeat, Environment.TickCount64, language, out campaignUiShown, out wristUiShown,
-                            promptOnly, pause?.Fit, suitThumbRest: movement?.TouchSuitAvailable == true);
+                            promptOnly, pause?.Fit, suitThumbRest: movement?.TouchSuitAvailable == true,
+                            scarabBoltPending: !sequencePose && movement?.ManualBoltPending == true,
+                            scarabIndexSlider: movement?.IndexSlider == true,
+                            sceneHint: sequencePose || menuOpen || flatScene ? 0 : rifle?.Scenery.Hint ?? 0,
+                            otherEye: projection.PresentedRightView.Pose, hudState: hud);
                         if(!promptOnly && comfort!=null && movement!=null)
                             overlayLayers+=comfort.Prepare(head,pause.Fit,movement.LastPublishedStick,movement.SnapTurning,
                                 projection.Fresh,frame.Period,now,overlay+overlayLayers);
@@ -644,7 +702,11 @@ internal static unsafe partial class Program
                     end.Layers = cinemaPrepared ? (nint)cinemaLayers :
                         scopePrepared || immersiveScopePrepared ? (nint)layers : (nint)projectionLayers;
                 }
-                int ended = xrEndFrame(session, &end);
+                int ended = SubmitLimited(session,&end,local,head);
+                if(nativePimax){
+                    if (end.LayerCount <= maxLayers) TraceLayers(end, ended, menuPrepared ? "menu" : cinemaPrepared ? "cinema" : campaignUiFrame ? "HUD" : "frame");
+                    if(ended<0) endFailureCode=ClassifyEndFailure(ended,true,menuPrepared,singleMenu);
+                }
                 if (ended == 0 && opticLayer != 0 && (reportedOptics & (1u << (int)opticLayer)) == 0)
                 {
                     reportedOptics |= 1u << (int)opticLayer;
@@ -756,4 +818,10 @@ internal static unsafe partial class Program
 
 
 
+
+
+
+
+
+// Forearm03
 

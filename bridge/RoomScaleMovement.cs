@@ -70,7 +70,7 @@ internal static unsafe partial class Program
         }
 
         public (Vector2 Walk, float Turn) Request(Pose? head, bool sticksReady,
-            bool manualWalk, bool manualTurn, long now)
+            bool manualWalk, bool manualTurn, long now, Pose? guide = null)
         {
             HeadYaw = float.NaN;
             RequestedTurn = 0;
@@ -91,10 +91,16 @@ internal static unsafe partial class Program
             }
 
             HeadYaw = yaw;
+            // The original Swarmer follows body aim. Compensate its turn like a physical turn,
+            // but keep walking and headset position derived from the actual head.
+            float desired = 0;
+            bool guided = guide is Pose sight && projection.TryGetRoomMotion(sight, out _, out desired);
+            if (guided) yaw = desired;
             float distance = offset.Length();
             bool hadWalk = walking, hadTurn = turning;
             walking = FollowWalking && !manualWalk && distance > (walking ? 0.085f : 0.18f);
-            turning = FollowHeadYaw && !manualTurn && MathF.Abs(yaw) > (turning ? 0.44f : 0.82f);
+            turning = !manualTurn && (guided ? MathF.Abs(yaw) > (turning ? .035f : .07f)
+                : FollowHeadYaw && MathF.Abs(yaw) > (turning ? .44f : .82f));
             if (manualWalk || !FollowWalking) followWalkUntil = 0;
             if (manualTurn) followTurnUntil = 0;
             Vector2 walk = walking ? offset * (Math.Clamp(distance * 1.5f, 0.25f, 0.55f) / distance) : Vector2.Zero;
@@ -113,7 +119,7 @@ internal static unsafe partial class Program
             }
             if (turning) followTurnUntil = now + 160;
             if (turning && !hadTurn) Console.WriteLine("Room-scale body turn requested.");
-            float turn = turning ? MathF.CopySign(Math.Clamp(MathF.Abs(yaw) * 1.15f, 0.40f, 1.0f), yaw) : 0;
+            float turn = turning ? MathF.CopySign(Math.Clamp(MathF.Abs(yaw) * (guided ? 2.5f : 1.15f), guided ? .55f : .40f, 1f), yaw) : 0;
             RequestedTurn = turn;
             return (walk, turn);
         }

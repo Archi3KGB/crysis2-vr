@@ -52,22 +52,52 @@ internal static unsafe partial class Program
             MathF.Abs(farDiameter / 0.32f / eyeWidth - 0.5f) > 0.0001f)
             throw new InvalidOperationException("The opening did not retain half the view width as the head moved.");
 
-        ScopeMount reflex = mount with { Kind = 3 };
+        ScopeMount reflex = mount with { Kind = 3, ReflexTarget = new Vector3(0,0,-10) };
         Pose offsetEye = head with { X = 0.006f };
         if (!TryProjectHoloDot(head, hand, reflex, out Pose centeredDot, out float dotSize) ||
             !TryProjectHoloDot(offsetEye, hand, reflex, out Pose movedDot, out _) ||
             MathF.Abs(centeredDot.X) > 0.0001f || movedDot.X is not (>= 0.0055f and <= 0.006f) ||
-            dotSize is not (> 0.0018f and < 0.0022f) ||
+            MathF.Abs(dotSize / (head.Z - first.Z) - 0.0096f) > 0.00001f ||
             TryProjectHoloDot(head with { X = 0.035f }, hand, reflex, out _, out _) ||
             TryProjectHoloDot(head with { Z = -0.70f }, hand, reflex, out _, out _))
             throw new InvalidOperationException("The reflex dot must shift on the window and disappear outside the aperture.");
 
+        if (TryProjectHoloDot(head, hand, reflex with { ReflexTarget=default }, out _, out _) ||
+            TryProjectHoloDot(head, hand, reflex with { ReflexTarget=Vector3.UnitZ }, out _, out _) ||
+            TryProjectHoloDot(head, hand, reflex with { ReflexTarget=new Vector3(float.NaN,0,-1) }, out _, out _))
+            throw new InvalidOperationException("Invalid or stale reflex target.");
+        foreach (float distance in new[]{ 2f, 5f, 10f, 30f, 100f, 3000f })
+        foreach (float lateral in new[]{-0.005f, 0f, 0.005f})
+        foreach (float roll in new[]{0f,0.65f,-0.9f})
+        {
+            var rotation=Quaternion.CreateFromAxisAngle(Vector3.UnitZ,roll);
+            Vector3 glass = new(0,0,-0.336f);
+            Vector3 wrist=glass-Vector3.Transform(mount.Offset,rotation);
+            var rotated = new Pose{X=wrist.X,Y=wrist.Y,Z=wrist.Z,Qz=rotation.Z,Qw=rotation.W};
+            var point = new Vector3(0.002f,-0.094f,-distance);
+            Vector3 eyeAt=Vector3.Transform(new Vector3(lateral,0.094f*0.336f/distance,0),rotation);
+            var viewer = head with {X=eyeAt.X,Y=eyeAt.Y};
+            if(!TryProjectHoloDot(viewer,rotated,reflex with {ReflexTarget=point},out Pose q,out _))
+                throw new InvalidOperationException("Visible reflex target rejected.");
+            Vector3 ray=new Vector3(q.X,q.Y,q.Z)-eyeAt;
+            var error=eyeAt+ray*((distance+0.336f)/-ray.Z)-(glass+Vector3.Transform(point,rotation));
+            if(error.Length()>0.00001f+distance*0.000001f)
+                throw new InvalidOperationException("Reflex reprojection missed the predicted point.");
+        }
+        foreach(float z in new[]{0.50f,0.6856506f,0.82f,1f}){
+            Pose e=head with {X=0.006f,Y=0.003f};
+            if(!TryProjectHoloDot(e,hand,reflex with {ViewScale=z},out Pose dot,out _))
+                throw new InvalidOperationException("Zoom lost the reflex dot");
+            var slopes=new Vector2(dot.X-e.X,dot.Y-e.Y)*z/(e.Z-dot.Z);
+            if(Vector2.Distance(slopes,new Vector2(-e.X,-e.Y)/10.336f)>0.00001f)
+                throw new InvalidOperationException("Zoomed projection no longer matches hit.");
+        }
         using var holo = CreateHoloDot();
         var core = holo.GetPixel(16, 16);
         var glow = holo.GetPixel(24, 16);
         var redCore = holo.GetPixel(22, 16);
-        if (core.A != 255 || core.R != 255 || redCore.A != 255 || redCore.R != 255 ||
-            redCore.G > 40 || redCore.B > 30 || glow.A is <= 0 or >= 255 ||
+        if (core.A != 255 || core.R != 255 || core.G < 240 || core.B < 200 || holo.GetPixel(19,16) != core || redCore.A != 255 || redCore.R != 255 ||
+            redCore.G > 40 || redCore.B > 30 || glow.A is < 180 or >= 255 || holo.GetPixel(29,16).A is <= 0 or > 50 ||
             holo.GetPixel(0, 0).A != 0 || glow != holo.GetPixel(8, 16))
             throw new InvalidOperationException("The holo dot needs an opaque bright core and a symmetric glow.");
 
@@ -335,4 +365,5 @@ internal static unsafe partial class Program
         }
     }
 }
+
 

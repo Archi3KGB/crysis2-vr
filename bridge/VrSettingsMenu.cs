@@ -6,10 +6,13 @@ using System.Numerics;
 
 internal static unsafe partial class Program
 {
-    private sealed class VrSettingsMenu
+    private sealed partial class VrSettingsMenu
     {
         public enum Command { None, Back, Recenter, Calibrate, Save, Restore }
-        private enum Section { Fit, Movement, Comfort, Aim, Hud, Performance, Controls, Guide }
+        private static readonly string[] AaModes = { "Off", "SMAA", "DLAA", "DLSS Quality", "DLSS Balanced", "DLSS Perf.", "DLSS Ultra Perf." };
+        public static string ModeName(int mode) => AaModes[mode];
+        private static readonly int[] Presets = { 0, 11, 12, 13 };
+        private enum Section { Fit, Movement, Comfort, Aim, Hud, Performance, Controls, Experimental, Guide }
         private enum Confirmation { None, Restore, ReplaceBinding, LeaveUnbound }
         private sealed record Row(string En, string Ru, Func<VrFitProfile, bool, string> Text,
             Func<VrFitProfile, int, VrFitProfile> Change = null, Command Command = Command.None, VrControl? Binding = null);
@@ -17,12 +20,12 @@ internal static unsafe partial class Program
         {
             ("Fit & Calibration", "Рост и калибровка"), ("Movement", "Передвижение"), ("View Comfort", "Комфорт"),
             ("Controllers & Aim", "Управление и прицел"), ("HUD & Menus", "Интерфейс"),
-            ("Performance", "Производительность"), ("VR Controls", "Управление VR"), ("How to Play", "Как играть")
+            ("Performance", "Производительность"), ("VR Controls", "Управление VR"), ("Experimental", "Экспериментальные функции"), ("How to Play", "Как играть")
         };
         private static readonly string[] EnglishTabs =
-            { "Fit", "Movement", "Comfort", "Aim", "HUD & Menus", "Performance", "Controls", "How to Play" };
+            { "Fit", "Movement", "Comfort", "Aim", "HUD & Menus", "Performance", "Controls", "Experimental", "How to Play" };
         private static readonly string[] RussianTabs = { "Калибровка","Передвижение","Комфорт",
-            "Контроллеры","Интерфейс","Графика VR","Управление VR","Как играть" };
+            "Контроллеры","Интерфейс","Графика VR","Управление VR","Эксперимент","Как играть" };
         private static string Flag(bool value, bool ru) => value ? ru ? "Вкл." : "On" : ru ? "Выкл." : "Off";
         private static string Degrees(int value) => $"{value:+0;-0;0}°";
         private static readonly int[] SprintDelays = { 0, 750, 1000, 1250, 1750, 2500 };
@@ -72,48 +75,77 @@ internal static unsafe partial class Program
             {
                 new("Weapon pitch trim", "Наклон оружия", (p,r) => Degrees(p.WeaponPitchTrim), (p,d) => p with { WeaponPitchTrim = Math.Clamp(p.WeaponPitchTrim + d,-30,30) }),
                 new("Weapon yaw trim", "Поворот оружия", (p,r) => Degrees(p.WeaponYawTrim), (p,d) => p with { WeaponYawTrim = Math.Clamp(p.WeaponYawTrim + d,-20,20) }),
-                new("Suit selection hand", "Рука выбора режима", (p,r) => p.SuitUsesRightHand ? r ? "Правая" : "Right" : r ? "Левая" : "Left",
-                    (p,d) => p with { SuitUsesRightHand = d > 0 }),
                 new("Weapon aim smoothing", "Сглаживание прицела", (p,r) => p.ControllerSmoothing==0 ? Flag(false,r) :
                     p.ControllerSmoothing==1 ? r ? "Слабое" : "Low" : r ? "Среднее" : "Medium",
                     (p,d) => p with { ControllerSmoothing=Math.Clamp(p.ControllerSmoothing+d,0,2) }),
                 new("Controller haptics", "Вибрация контроллеров", (p,r) => p.Haptics==0 ? Flag(false,r) : $"{p.Haptics}%",
-                    (p,d) => p with { Haptics=Math.Clamp(p.Haptics+10*d,0,100) })
+                    (p,d) => p with { Haptics=Math.Clamp(p.Haptics+10*d,0,100) }),
             },
             new Row[]
             {
                 new("Wrist HUD", "Интерфейс на руке", (p,r) => Flag(p.WristHudEnabled,r), (p,d) => p with { WristHudEnabled = d > 0 }),
-                new("Wrist HUD opacity", "Яркость интерфейса", (p,r) => $"{p.WristHudOpacity}%", (p,d) => p with { WristHudOpacity = Math.Clamp(p.WristHudOpacity + 5*d,55,100) }),
+                new("Wrist HUD size", "Размер на запястье", (p,r) => $"{p.WristSize}%", (p,d) => p with { WristSize = Math.Clamp(p.WristSize + 5*d,50,160) }),
+                new("Wrist HUD opacity", "Яркость интерфейса", (p,r) => $"{p.WristHudOpacity}%", (p,d) => p with { WristHudOpacity = Math.Clamp(p.WristHudOpacity + 5*d,15,100) }),
                 new("Menu scale", "Размер меню", (p,r) => $"{p.MenuScale}%", (p,d) => p with { MenuScale = Math.Clamp(p.MenuScale + 5*d,80,130) }),
                 new("Menu distance", "Расстояние до меню", (p,r) => $"{p.MenuDistanceCm} {(r ? "см" : "cm")}", (p,d) => p with { MenuDistanceCm = Math.Clamp(p.MenuDistanceCm + 5*d,90,200) }),
-                new("Suit selector height", "Высота меню костюма", (p,r) => $"+{p.SuitSelectorRaiseCm} {(r ? "см" : "cm")}",
-                    (p,d) => p with { SuitSelectorRaiseCm = Math.Clamp(p.SuitSelectorRaiseCm + 2*d, 0, VrFitProfile.MaxSuitSelectorRaiseCm) }),
                 new("Interaction prompts", "Подсказки действий", (p,r) => Flag(p.InteractionPrompts,r), (p,d) => p with { InteractionPrompts = d > 0 })
             },
             new Row[]
             {
                 new("Render scale", "Масштаб изображения", (p,r) => $"{p.RenderScalePercent}%", (p,d) => p with { RenderScalePercent = Math.Clamp(p.RenderScalePercent+5*d,70,130) }),
-                new("Per-eye render size", "Разрешение на глаз", (p,r) => $"{p.RenderSize(false).Width} × {p.RenderSize(false).Height}"),
-                new("Scene sharpening", "Резкость изображения", (p,r) => Flag(p.SceneSharpening,r), (p,d) => p with { SceneSharpening = d > 0 }),
+                new("Output per eye", "Вывод на глаз", (p,r) => Environment.GetEnvironmentVariable("C2VR_OUTPUT_SIZE") ??
+                    $"{p.RenderSize(false).Width} × {p.RenderSize(false).Height}"),
+                new("Scene sharpening", "Резкость изображения", (p,r) => p.SceneSharpening && p.Sharpness > 0 ? $"{p.Sharpness}%" : Flag(false,r),
+                    (p,d) => {
+                        int level = Math.Clamp((p.SceneSharpening ? p.Sharpness : 0) + 10*d, 0, 100);
+                        return p with { SceneSharpening = level > 0, Sharpness = level };
+                    }),
                 new("Depth of field", "Глубина резкости", (p,r) => Flag(p.DepthOfField,r), (p,d) => p with { DepthOfField = d > 0 }),
-                new("Performance preset", "Быстродействие", null, (p,d) => p with { RenderScalePercent = 80, SceneSharpening = true, DepthOfField = false }),
-                new("Balanced preset", "Сбалансированный", null, (p,d) => p with { RenderScalePercent = 100, SceneSharpening = true, DepthOfField = false }),
-                new("Quality preset", "Качество", null, (p,d) => p with { RenderScalePercent = 115, SceneSharpening = true, DepthOfField = false }),
-                new("Frame timing display", "Частота кадров", (p,r) => Flag(p.FrameTiming,r),(p,d)=>p with { FrameTiming=d>0 })
+                new("Performance preset", "Быстродействие", null, (p,d) => p with { RenderScalePercent = 80, SceneSharpening = true, Sharpness = 100, DepthOfField = false }),
+                new("Balanced preset", "Сбалансированный", null, (p,d) => p with { RenderScalePercent = 100, SceneSharpening = true, Sharpness = 100, DepthOfField = false }),
+                new("Quality preset", "Качество", null, (p,d) => p with { RenderScalePercent = 115, SceneSharpening = true, Sharpness = 100, DepthOfField = false }),
+                new("Frame timing display", "Частота кадров", (p,r) => Flag(p.FrameTiming,r),(p,d)=>p with { FrameTiming=d>0 }),
+                new("Anti-aliasing", "Сглаживание", (p,r) => AaModes[p.AntiAliasing],
+                    (p,d) => {
+                        int mode = Math.Clamp(p.AntiAliasing + d, 0, AaModes.Length - 1);
+                        return p with { AntiAliasing = mode, StereoSmaaEnabled = mode == 1 };
+                    }),
+                new("DLAA / DLSS preset", "Профиль DLAA / DLSS",
+                    (p,r) => p.NgxPreset == 0 ? (r ? "Авто" : "Auto") : ((char)('A' + p.NgxPreset - 1)).ToString(),
+                    (p,d) => p with { NgxPreset = Presets[Math.Clamp(Array.IndexOf(Presets,p.NgxPreset) + d, 0, Presets.Length - 1)] }),
+                new("Tessellation", "Тесселяция", (p,r) => Flag(p.DxTessellation,r), (p,d) => p with { DxTessellation = d > 0 }),
+                new("Surface relief (POM)", "Рельеф поверхностей (POM)", (p,r) => Flag(p.PomEnabled,r), (p,d) => p with { PomEnabled = d > 0 }),
+                new("Contact shadows (SSDO)", "Контактные тени (SSDO)", (p,r) => Flag(p.SsdoEnabled,r), (p,d) => p with { SsdoEnabled = d > 0 })
             },
             new Row[]
             {
                 new("Move / Turn", "Ходьба / поворот", (p,r) => p.RightStickMovement ? r ? "Правый / левый" : "Right / left" :
                     r ? "Левый / правый" : "Left / right", (p,d) => p with { RightStickMovement = d > 0 }),
-                new("Fire / Aim or visor zoom", "Огонь / прицел или зум", (p,r) => r ? "Правый / левый курок" : "Right / left trigger"),
+                new("Fire / Aim, zoom or Nanovision", "Огонь / прицел, зум или нанозрение", (p,r) => r ? "Правый / левый курок" : "Right / left trigger"),
                 new("Foregrip / Pick up / Swap / Use", "Цевьё / подбор / смена / действие", (p,r) => r ? "Левый хват" : "Left grip"),
-                new("Suit selector", "Режим костюма", (p,r) => r ? "Сенсор слева" : "Left thumb rest"),
+                new("Modules", "Модули", (p,r) => r ? "Левый стик ×2" : "Left stick ×2"),
                 new("Reload / Weapon Setup", "Перезарядка / оружие", null, Binding: VrControl.Reload),
                 new("Cycle weapons / explosives", "Оружие / взрывчатка", null, Binding: VrControl.Cycle),
                 new("Tactical visor", "Визор", null, Binding: VrControl.Visor),
                 new("Pause", "Пауза", null, Binding: VrControl.Pause),
                 new("Sprint while moving", "Бег на ходу", null, Binding: VrControl.Sprint),
-                new("Fire mode / Contextual melee", "Режим огня / контекстный удар", null, Binding: VrControl.FireMode)
+                new("Fire mode / Contextual melee", "Режим огня / контекстный удар", null, Binding: VrControl.FireMode),
+                new("Use via keyboard (F)", "Действие через клавишу F", (p,r) => Flag(p.KeyboardUse,r),
+                    (p,d) => p with { KeyboardUse = d > 0 })
+            },
+            new Row[]
+            {
+                new("Independent hands", "Независимые руки", (p,r) => Flag(p.IndependentHands,r),
+                    (p,d) => p with { IndependentHands = d > 0 }),
+                new("Pick up and release props", "Взять или отпустить предмет", (p,r) => r ? "Любой рукой" : "Either hand"),
+                new("Hold two separate props", "Держать два предмета", (p,r) => r ? "По одному" : "One per hand"),
+                new("Pass a prop between hands", "Передать предмет", (p,r) => r ? "В обе стороны" : "Both ways"),
+                new("Manual weapons", "Ручная перезарядка", (p,r) => Flag(p.ScarabManualReload,r),
+                    (p,d) => p with { ScarabManualReload = d > 0 }),
+                new("SCARAB, SCAR, Feline, Grendel", "SCARAB, SCAR, Feline, Grendel", (p,r) => r ? "Проверено" : "Tested"),
+                new("CELL SCAR, CELL Feline", "CELL SCAR, CELL Feline", (p,r) => r ? "Проверено" : "Tested"),
+                new("M12 Nova, Hammer, AY-69", "M12 Nova, Hammer, AY-69", (p,r) => r ? "Пистолеты" : "Sidearms"),
+                new("DSG-1", "DSG-1", (p,r) => r ? "Частично" : "Partial")
             }
         };
         private static readonly Rectangle BackBox = new(282, 648, 130, 47);
@@ -127,24 +159,66 @@ internal static unsafe partial class Program
         private VrButton pendingButton;
         public int Revision { get; private set; }
         public bool ModalOpen => confirmation != Confirmation.None;
+        public static void CheckGraphics(string folder)
+        {
+            Directory.CreateDirectory(folder);
+            TestFitMenu(folder);
+            string file = Path.Combine(folder, "test-graphics.json");
+            File.WriteAllText(file, "{\"StereoSmaaEnabled\":true}");
+            var fit = VrFitProfile.Load(file);
+            var menu = new VrSettingsMenu();
+            menu.Select(10 + (int)Section.Performance,ref fit);
+            if (fit.IndependentHands || fit.ScarabManualReload) throw new Exception("Legacy defaults");
+            (fit with { IndependentHands=true, ScarabManualReload=true }).Save(file);
+            if (VrFitProfile.Load(file) is not { IndependentHands:true, ScarabManualReload:true }) throw new Exception("Experimental save");
+            if (fit.AntiAliasing != 1 || fit.KeyboardUse) throw new Exception("Profile migration");
+            void Change(int row, bool plus)
+            {
+                var r = plus ? Plus(menu.RowAt(row)) : Minus(menu.RowAt(row));
+                int hit = menu.Hit(new Vector2((r.X + r.Width * .5f) / VrMenuSurface.Width, (r.Y + r.Height * .5f) / VrMenuSurface.Height));
+                if (hit != 100 + 2 * row + (plus ? 1 : 0) || menu.Select(hit,ref fit) != Command.Save)
+                    throw new Exception($"Performance row {row} hit {hit}");
+            }
+            Change(8,false);
+            fit.Save(file);
+            if (VrFitProfile.Load(file).AntiAliasing != 0) throw new Exception("Disabled SMAA restored itself");
+            for (int i = 1; i <= 6; i++) { Change(8,true); if (fit.AntiAliasing != i) throw new Exception("AA mode order"); }
+            for (int i = 11; i <= 13; i++) { Change(9,true); if (fit.NgxPreset != i) throw new Exception("Preset order"); }
+            fit = fit with { SceneSharpening = false, Sharpness = 0 };
+            Change(2,true);
+            for (int row=10;row<=12;row++) Change(row,false);
+            fit.Save(file);
+            var read = VrFitProfile.Load(file);
+            if (read.KeyboardUse || read.AntiAliasing != 6 || read.NgxPreset != 13 || read.DxTessellation || read.PomEnabled ||
+                read.SsdoEnabled || !read.SceneSharpening || read.Sharpness != 10) throw new Exception("Graphics settings round trip");
+            foreach (var language in new[] { VrLanguage.English, VrLanguage.Russian })
+            {
+                using var image = menu.Draw(read,0,language,"");
+                image.Image.Save(Path.Combine(folder, $"graphics-{language}.png"), System.Drawing.Imaging.ImageFormat.Png);
+            }
+            Console.WriteLine("Mode, preset, effects, sharpening, SMAA migration, hit tests and profile round trip passed.");
+        }
+
         public string SectionName => section.ToString().ToLowerInvariant();
         public void Reset()
         {
-            section = Section.Fit;
+            fitting=false;origin=null;ghost=null;section=Section.Fit;
             guidePage = 0;
             confirmation = Confirmation.None;
             selectedBinding = null;
             ++Revision;
         }
 
-        private static Rectangle Tab(int i) => new(26, 102 + i * 66, 228, 55);
+        private static Rectangle Tab(int i) => new(26, 101 + i * 58, 228, 51);
         private Rectangle RowAt(int i)
         {
-            if (section == Section.Controls) return new(282, 145 + i * 44, 824, 40);
+            if (section == Section.Experimental) return new(282, 145 + i * 54, 824, 49);
+            if (section == Section.Controls) return new(282, 145 + i * 41, 824, 38);
             if (section == Section.Performance)
             {
-                if (i is >= 4 and <= 6) return new(295 + (i - 4) * 250, 378, 237, 51);
-                if (i == 7) return new(282, 454, 824, 49);
+                const int pitch = 41;
+                if (i is >= 4 and <= 6) return new(295 + (i - 4) * 250, 145 + 4 * pitch, 237, 39);
+                return new(282, 145 + (i >= 7 ? i - 2 : i) * pitch, 824, 39);
             }
             return new(282, 145 + i * 57, 824, 49);
         }
@@ -164,6 +238,8 @@ internal static unsafe partial class Program
                     if (BindingChoice(i).Contains(x,y)) return 200 + i;
                 return 0;
             }
+            if(fitting)return FitHit(x,y);
+            if(section==Section.Experimental && FitButton.Contains(x,y))return 400;
             if (section != Section.Guide && RestoreBox.Contains(x,y)) return 2;
             for (int i = 0; i < Titles.Length; ++i)
                 if (Tab(i).Contains(x,y)) return 10 + i;
@@ -185,7 +261,8 @@ internal static unsafe partial class Program
 
         public Command Back(VrFitProfile profile)
         {
-            if (ModalOpen) confirmation = Confirmation.None;
+            if(fitting){fitting=false;origin=null;ghost=null;}
+            else if (ModalOpen) confirmation = Confirmation.None;
             else if (selectedBinding != null) selectedBinding = null;
             else if (VrButtonBindings.Actions.Any(action => profile.Controls.For(action) == VrButton.Unbound))
                 confirmation = Confirmation.LeaveUnbound;
@@ -197,6 +274,8 @@ internal static unsafe partial class Program
         public Command Select(int hit, ref VrFitProfile profile)
         {
             if (hit == 1) return Back(profile);
+            if(fitting)return FitChange(hit,ref profile);
+            if(hit==400 && section==Section.Experimental && !ModalOpen){fitting=true;currentFit=profile;++Revision;return Command.None;}
             if (ModalOpen)
             {
                 if (hit != 3) return Command.None;
@@ -207,7 +286,7 @@ internal static unsafe partial class Program
                 if (accepted == Confirmation.ReplaceBinding) return ApplyBinding(pendingButton, ref profile);
                 if (section == Section.Controls)
                 {
-                    profile = profile with { ButtonBindings = null, RightStickMovement = false };
+                    profile = profile with { ButtonBindings = null, RightStickMovement = false, KeyboardUse = false };
                     return Command.Save;
                 }
                 profile = new();
@@ -279,6 +358,8 @@ internal static unsafe partial class Program
                 surface.Navigation(Tab(i), ru ? RussianTabs[i] : EnglishTabs[i], i == lit);
 
             surface.Section(new(282, 76, 824, 516));
+            if(fitting)return DrawFit(surface,profile,hover,ru,status);
+            if(section==Section.Experimental)surface.Button(FitButton,ru?"Настройка браслета":"Forearm fit",hover==400,center:true);
             if (section == Section.Guide)
             {
                 VrPlayGuide.Draw(surface, guidePage, profile, hover, language);
@@ -327,10 +408,10 @@ internal static unsafe partial class Program
                     int preset = i switch { 4 => 80, 5 => 100, 6 => 115, _ => 0 };
                     bool isPreset = section == Section.Performance;
                     if (isPreset)
-                        label = i switch { 4 => VrText(language, "Performance", "Быстродействие"),
+                        label = i switch { 4 => VrText(language, "Performance", "Скорость"),
                             5 => VrText(language, "Balanced", "Баланс"), _ => VrText(language, "Quality", "Качество") };
                     bool active = isPreset && profile.RenderScalePercent == preset &&
-                        profile.SceneSharpening && !profile.DepthOfField;
+                        profile.SceneSharpening && profile.Sharpness == 100 && !profile.DepthOfField;
                     surface.Button(box, label, hover == choice + 1, badge: isPreset, active: active);
                     continue;
                 }
@@ -346,10 +427,16 @@ internal static unsafe partial class Program
                 surface.Text(row.Text(profile, ru), value, muted: true,
                     center: row.Change != null, end: row.Change == null);
             }
-            surface.Footer(status.Length > 0 ? status : section == Section.Performance
-                ? VrText(language, "Render scale and depth of field take effect after restart.",
-                    "Масштаб и глубина резкости — после перезапуска.") : section == Section.Controls
-                ? VrText(language, "Select a binding to edit it. Menu and vehicle buttons stay fixed.",
+            surface.Footer(status.Length > 0 ? status : section == Section.Experimental
+                ? VrText(language, "Both options start off. Other models keep their standard animations.",
+                    "Обе функции изначально выключены. У остальных моделей стандартная анимация.")
+                : section == Section.Performance
+                ? VrText(language, "AA changes on resume. Restart for resolution or scene effects.",
+                    "Сглаживание меняется при продолжении. Масштаб и эффекты требуют перезапуска.") : section == Section.Controls
+                ? hover is 120 or 121
+                    ? VrText(language, "If grip fails at doors or switches, try this with Use bound to F.",
+                        "Для дверей и выключателей. В игре назначьте действие на F.")
+                    : VrText(language, "Select a binding to edit it. Menu and vehicle buttons stay fixed.",
                     "Выберите назначение. Кнопки меню и транспорта постоянны.") : "");
             surface.Button(BackBox, VrText(language, "Back", "Назад"), hover == 1, center: true);
             surface.Button(RestoreBox, section == Section.Controls ? VrText(language, "Reset controls", "Сброс управления") :
@@ -397,3 +484,5 @@ internal static unsafe partial class Program
         }
     }
 }
+
+

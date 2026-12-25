@@ -10,146 +10,126 @@ internal static unsafe partial class Program
     private enum WristSuitMode : byte { None, Armor, Cloak }
     private readonly record struct WristStatus(WristFireMode Fire, WristSuitMode Suit, bool Visor, bool Nanovision);
 
-    private static class WristHud
+    private static partial class WristHud
     {
-        public const int Width = 840, Height = 288;
-        public const float WidthMeters = 0.134f, HeightMeters = WidthMeters * Height / Width;
-        private static readonly Color Ink = Color.FromArgb(230, 244, 250, 252);
-        private static readonly Color CyanInk = Color.FromArgb(230, 128, 221, 240);
-        private static readonly Color Track = Color.FromArgb(230, 35, 71, 93);
-        private static readonly Color Edge = Color.FromArgb(230, 112, 184, 208);
+        // 03B inner forearm panel
+        public const int Width=736, Height=336;
+        public const float WidthMeters=.158f, HeightMeters=WidthMeters*Height/Width;
+        private const float WristInset=.083f;
+        private static readonly Color Ink=Color.FromArgb(249,255,255);
+        private static readonly Color CyanInk=Color.FromArgb(94,255,233);
+        private static readonly Color Amber=Color.FromArgb(255,191,67);
+        private static readonly Color Track=Color.FromArgb(29,70,77);
 
-        public static bool TryPlace(Pose eye, StereoForearmPose? forearm, out Pose panel)
+        public static bool TryPlace(Pose eye, StereoForearmPose? forearm, out Pose panel, Pose? rightEye = null,VrFitProfile fit=null)
         {
-            panel = default;
-            if (forearm is not StereoForearmPose arm) return false;
-            Vector3 direction = arm.Wrist - arm.Elbow;
-            float length = direction.Length();
-            if (!(length is >= 0.09f and <= 0.65f && arm.Radius is >= 0.015f and <= 0.065f)) return false;
-            Vector3 along = direction / length;
-            // Place the display on the upper side of the forearm, a quarter-turn from the hand-back normal.
-            Vector3 outward = Vector3.Cross(along, arm.Dorsal);
-            if (!(outward.LengthSquared() >= 0.04f && outward.LengthSquared() <= 1.6f)) return false;
-            outward = Vector3.Normalize(outward);
-            Vector3 center = arm.Wrist - along * MathF.Min(0.074f, length * 0.42f) + outward * (arm.Radius + 0.001f);
-            if (!(center.LengthSquared() is >= 0.015f and <= 2.25f) || Vector3.Dot(outward, -center) <= 0.005f)
-                return false;
-
-            Vector3 up = Vector3.Cross(outward, along);
-            Quaternion surface = Quaternion.CreateFromRotationMatrix(new Matrix4x4(
-                along.X, along.Y, along.Z, 0, up.X, up.Y, up.Z, 0, outward.X, outward.Y, outward.Z, 0, 0, 0, 0, 1));
-            Quaternion eyeRotation = new(eye.Qx, eye.Qy, eye.Qz, eye.Qw);
-            if (!(eyeRotation.LengthSquared() is >= 0.95f and <= 1.05f)) return false;
-            Vector3 point = Vector3.Transform(center, eyeRotation) + new Vector3(eye.X, eye.Y, eye.Z);
-            if (!float.IsFinite(point.LengthSquared())) return false;
-            Quaternion rotation = Quaternion.Normalize(eyeRotation * surface);
-            panel = new Pose { X = point.X, Y = point.Y, Z = point.Z, Qx = rotation.X, Qy = rotation.Y, Qz = rotation.Z, Qw = rotation.W };
+            panel=default;
+            if(forearm is not StereoForearmPose arm)return false;
+            Vector3 axis=arm.Wrist-arm.Elbow;
+            float length=axis.Length();
+            if(!(length is >=.09f and <=.65f && arm.Radius is >=.015f and <=.065f))return false;
+            axis/=length;
+            Vector3 palm=axis*Vector3.Dot(arm.Dorsal,axis)-arm.Dorsal;
+            if(!(palm.LengthSquared() is >.035f and <1.6f))return false;
+            palm=Vector3.Normalize(palm);
+            var q=new Quaternion(eye.Qx,eye.Qy,eye.Qz,eye.Qw);
+            if(!(q.LengthSquared() is >=.95f and <=1.05f))return false;
+            var origin=new Vector3(eye.X,eye.Y,eye.Z);
+            var mid=rightEye is Pose right ? Vector3.Lerp(origin,new Vector3(right.X,right.Y,right.Z),.5f) : origin;
+            // The solved bone is offset within the asymmetric suit cuff. Keep the
+            // palm-side mount and correct its lateral drift toward the visible center.
+            var center=arm.Wrist-axis*MathF.Min((fit?.CuffDistance??83)*.001f,length*.9f);
+            var toEyes=Vector3.Transform(mid-origin,Quaternion.Inverse(q))-center;
+            var radial=toEyes-axis*Vector3.Dot(toEyes,axis);
+            float radius=arm.Radius+(fit?.CuffLift??4)*.001f;
+            const float rad=MathF.PI/180;
+            palm=Vector3.Transform(palm,Quaternion.CreateFromAxisAngle(axis,(fit?.CuffAround??0)*rad));
+            if(!(radial.LengthSquared()>radius*radius))return false;
+            var outward=palm;
+            var point=origin+Vector3.Transform(center+outward*radius,q);
+            var normal=mid-point;
+            if(!(normal.LengthSquared() is >.015f and <2.25f))return false;
+            normal=Vector3.Normalize(normal);
+            if(!(Vector3.Dot(normal,Vector3.Transform(palm,q))>.06f))return false;
+            // Rigid inner cuff. Gaze only determines visibility.
+            var horizontal=Vector3.Normalize(Vector3.Transform(axis,q));
+            normal=Vector3.Normalize(Vector3.Transform(palm,q));
+            var up=Vector3.Cross(normal,horizontal);
+            var orientation=Quaternion.CreateFromRotationMatrix(new Matrix4x4(
+                horizontal.X,horizontal.Y,horizontal.Z,0,up.X,up.Y,up.Z,0,normal.X,normal.Y,normal.Z,0,0,0,0,1));
+            if(fit!=null)orientation=Quaternion.Normalize(orientation*CuffRotation(fit));
+            if(Vector3.Dot(Vector3.Transform(Vector3.UnitZ,orientation),Vector3.Normalize(mid-point))<=.03f)return false;
+            panel=new Pose{X=point.X,Y=point.Y,Z=point.Z,Qx=orientation.X,Qy=orientation.Y,Qz=orientation.Z,Qw=orientation.W};
             return true;
         }
-
+        public static Quaternion CuffRotation(VrFitProfile p){
+            const float rad=MathF.PI/180;
+            return Quaternion.CreateFromAxisAngle(Vector3.UnitZ,p.CuffTurn*rad)
+                 * Quaternion.CreateFromAxisAngle(Vector3.UnitX,p.CuffBank*rad)
+                 * Quaternion.CreateFromAxisAngle(Vector3.UnitY,-p.CuffPitch*rad);
+        }
+        // The map is already camera-relative. Roll the whole radar in its
+        // aperture using the horizontal perspective derivative at its center.
+        public static float RadarAngle(Pose eye,Pose? right,Pose panel,float scale){
+            var inv=Quaternion.Inverse(new Quaternion(eye.Qx,eye.Qy,eye.Qz,eye.Qw));
+            var rel=inv*new Quaternion(panel.Qx,panel.Qy,panel.Qz,panel.Qw);
+            var r=Vector3.Transform(Vector3.UnitX,rel);
+            var u=Vector3.Transform(Vector3.UnitY,rel);
+            var mid=new Vector3(eye.X,eye.Y,eye.Z);
+            if(right is Pose e)mid=(mid+new Vector3(e.X,e.Y,e.Z))*.5f;
+            var c=Vector3.Transform(new Vector3(panel.X,panel.Y,panel.Z)-mid,inv)
+                -r*(204f/Width*WidthMeters*scale);
+            float h=r.Z*c.X-r.X*c.Z,v=u.Z*c.X-u.X*c.Z;
+            return MathF.Atan2(-v,h)*180/MathF.PI;
+        }
         public static void CheckPlacement()
         {
-            Pose eye = new() { Qw = 1, Y = 1.6f };
-            StereoForearmPose arm = new(new Vector3(-0.14f, -0.24f, -0.53f),
-                new Vector3(-0.40f, -0.24f, -0.53f), -Vector3.UnitZ, 0.031f);
-            if (!TryPlace(eye, arm, out Pose cuff) || TryPlace(eye, null, out _) ||
-                TryPlace(eye, arm with { Dorsal = Vector3.UnitZ }, out _) ||
-                MathF.Abs(cuff.X - (arm.Wrist.X - 0.074f)) > 0.0001f ||
-                MathF.Abs(cuff.Y - (eye.Y + arm.Wrist.Y + arm.Radius + 0.001f)) > 0.0001f ||
-                MathF.Abs(cuff.Z - arm.Wrist.Z) > 0.0001f)
-                throw new InvalidOperationException("Forearm surface placement or occlusion failed.");
-            Quaternion turn = Quaternion.CreateFromAxisAngle(Vector3.UnitY, 0.6f);
-            Pose turned = eye with { Qy = turn.Y, Qw = turn.W };
-            if (!TryPlace(turned, arm, out Pose transformed) ||
-                Vector3.Distance(new Vector3(transformed.X, transformed.Y - eye.Y, transformed.Z),
-                    Vector3.Transform(new Vector3(cuff.X, cuff.Y - eye.Y, cuff.Z), turn)) > 0.0001f)
-                throw new InvalidOperationException("Forearm did not follow the stereo frame's camera pose.");
+            Pose eye=new(){Qw=1,Y=1.6f};
+            var arm=new StereoForearmPose(new(-.14f,-.24f,-.53f),new(-.40f,-.24f,-.53f),-Vector3.UnitZ,.031f);
+            if(!TryPlace(eye,arm,out var dial)||TryPlace(eye,null,out _)||
+                TryPlace(eye,arm with{Dorsal=Vector3.UnitZ},out _)||
+                MathF.Abs(dial.X+.223f)>.0001f||MathF.Abs(HeightMeters-.07213f)>.00001f)
+                throw new InvalidOperationException("Inner wrist attachment or back-face rejection failed.");
+            foreach(float roll in new[]{-.75f,0,.75f}){
+                var q=Quaternion.CreateFromYawPitchRoll(.6f,.21f,-.3f);
+                var turned=eye with{Qx=q.X,Qy=q.Y,Qz=q.Z,Qw=q.W};
+                var offset=Vector3.Transform(new Vector3(.064f,0,0),q);
+                var right=turned with{X=offset.X,Y=turned.Y+offset.Y,Z=offset.Z};
+                var dorsal=Vector3.Transform(arm.Dorsal,Quaternion.CreateFromAxisAngle(Vector3.UnitX,roll));
+                if(!TryPlace(turned,arm with{Dorsal=dorsal},out var p,right))throw new InvalidOperationException("Lost rolled wrist");
+                var panelRotation=new Quaternion(p.Qx,p.Qy,p.Qz,p.Qw);
+                var vector=new Vector3(p.X,p.Y-turned.Y,p.Z);
+                var fromAxis=Vector3.Transform(vector,Quaternion.Inverse(q))-(arm.Wrist-WristInset*Vector3.UnitX);
+                if(Vector3.Dot(Vector3.Transform(Vector3.UnitZ,panelRotation),Vector3.Transform(-dorsal,q))<.9999f ||
+                   Vector3.Dot(Vector3.Transform(Vector3.UnitX,panelRotation),Vector3.Transform(Vector3.UnitX,q))<.9999f ||
+                   Vector3.Distance(fromAxis,-dorsal*.035f)>.0001f)
+                    throw new InvalidOperationException("Cuff slipped during wrist roll.");
+            }
+            foreach(float tilt in new[]{-1.3f,-.6f,.4f,1.25f}){
+                var axis=new Vector3(MathF.Cos(tilt),MathF.Sin(tilt),0);
+                var angled=arm with{Elbow=arm.Wrist-axis*.26f};
+                if(!TryPlace(eye,angled,out var panel) ||
+                    Vector3.Dot(axis,Vector3.Transform(Vector3.UnitX,new Quaternion(panel.Qx,panel.Qy,panel.Qz,panel.Qw)))<.9999f)
+                    throw new InvalidOperationException("Cuff lost forearm direction.");
+                if(MathF.Abs(RadarAngle(eye,null,panel,1)-tilt*180/MathF.PI)>.01f)
+                    throw new InvalidOperationException("Radar did not compensate for forearm rotation.");
+            }
         }
-
-        public static Bitmap Draw(EquipmentStatus equipment, WristStatus status, float energy,
-            int warningPulse = 0, VrLanguage language = VrLanguage.English)
+        private static void Numeral(Graphics g,string s,float x,float y,float size,Brush ink){
+            using var font=new Font("Segoe UI",size,FontStyle.Bold,GraphicsUnit.Pixel);
+            using var fmt=new StringFormat(StringFormat.GenericTypographic){Alignment=StringAlignment.Center,LineAlignment=StringAlignment.Center};
+            using var shadow=new SolidBrush(Color.FromArgb(220,0,12,17));
+            g.DrawString(s,font,shadow,x+1,y+2,fmt);
+            g.DrawString(s,font,ink,x,y,fmt);
+        }
+        public static Bitmap Draw(EquipmentStatus equipment,WristStatus status,float energy,int warningPulse=0,
+            VrLanguage language=VrLanguage.English,WristMap.Sample map=default,int shimmer=0,WristContacts contacts=null,WristSuitMode outgoing=WristSuitMode.None,int reveal=16,bool extra=false,float radarAngle=0)
         {
-            var bitmap = new Bitmap(Width, Height, PixelFormat.Format32bppArgb);
-            using var g = Graphics.FromImage(bitmap);
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
-            g.ScaleTransform(3, 3);
-            using var white = new SolidBrush(Ink);
-            using var cyan = new SolidBrush(CyanInk);
-            using var outline = new Pen(Edge, 2);
-            using var pen = new Pen(CyanInk, 2.05f) { LineJoin = LineJoin.Round, StartCap = LineCap.Round, EndCap = LineCap.Round };
-            using var dark = new SolidBrush(Color.FromArgb(155, 6, 15, 22));
-            g.DrawLines(outline, new PointF[] { new(24, 8), new(3, 8), new(3, 84), new(24, 84) });
-            if (equipment.HasAmmo)
-            {
-                string rounds = equipment.Magazine.ToString(System.Globalization.CultureInfo.InvariantCulture);
-                string reserve = FormattableString.Invariant($"/ {equipment.Reserve}");
-                using var first = new Font("Segoe UI", rounds.Length > 2 ? 32 : 41, FontStyle.Bold, GraphicsUnit.Pixel);
-                using var second = new Font("Segoe UI", reserve.Length > 5 ? 23 : 28, FontStyle.Bold, GraphicsUnit.Pixel);
-                using var count = new Font("Segoe UI", 27, FontStyle.Bold, GraphicsUnit.Pixel);
-                g.DrawString(rounds, first, dark, 29, 2, StringFormat.GenericTypographic);
-                g.DrawString(rounds, first, white, 28, 1, StringFormat.GenericTypographic);
-                float reserveX = 31 + g.MeasureString(rounds, first, 128, StringFormat.GenericTypographic).Width;
-                g.DrawString(reserve, second, cyan, reserveX, 12, StringFormat.GenericTypographic);
-                g.DrawEllipse(pen, 212, 18, 15, 19);
-                g.DrawLines(pen, new PointF[] { new(215, 17), new(215, 12), new(221, 12), new(224, 18), new(227, 16), new(225, 10) });
-                g.DrawString(equipment.Belt.ToString(System.Globalization.CultureInfo.InvariantCulture), count, white, 237, 9, StringFormat.GenericTypographic);
-                DrawFire(g, cyan, pen, status.Fire);
-            }
-
-            if (equipment.HasEnergy)
-            {
-                DrawEnergy(g, energy, warningPulse, language);
-            }
-
-            if (status.Suit != WristSuitMode.None)
-                DrawStatus(g, cyan, pen, (int)status.Suit, 211, 53);
-            if (status.Visor)
-                DrawStatus(g, cyan, pen, 3, 235, 53);
-            if (status.Nanovision)
-                DrawStatus(g, cyan, pen, 4, 259, 53);
-            return bitmap;
+            var bmp=new Bitmap(Width,Height,PixelFormat.Format32bppArgb);
+            using var g=Graphics.FromImage(bmp);
+            g.SmoothingMode=SmoothingMode.AntiAlias;g.TextRenderingHint=TextRenderingHint.AntiAliasGridFit;
+            return Render03(g,bmp,equipment,status,energy,warningPulse,language,map,shimmer,contacts,outgoing,reveal,extra,radarAngle);
         }
-
-        private static void DrawEnergy(Graphics g, float energy, int pulse, VrLanguage language)
-        {
-            bool warning = pulse > 0;
-            using var fill = new SolidBrush(warning ? Color.FromArgb(230, 164 + pulse * 27, 56 + pulse * 14, 53 + pulse * 8) : CyanInk);
-            using var empty = new SolidBrush(warning ? Color.FromArgb(230, 47 + pulse * 29, 29, 41) : Track);
-            float filled = 18 * Math.Clamp(energy, 0, 100) / 100f;
-            for (int i = 0; i < 18; i++)
-            {
-                float x = 30 + i * 9.7f;
-                // Index zero is at the elbow end, so the wrist-end bars empty first.
-                float width = 7 * Math.Clamp(filled - i, 0, 1);
-                if (width > 0) g.FillRectangle(fill, x, 58, width, 25);
-                if (width < 7) g.FillRectangle(empty, x + width, 58, 7 - width, 25);
-            }
-
-            if (!warning) return;
-            string text = VrText(language, "LOW ENERGY", "МАЛО ЭНЕРГИИ");
-            using var font = new Font("Segoe UI", 14, FontStyle.Bold, GraphicsUnit.Pixel);
-            using var format = new StringFormat(StringFormat.GenericTypographic) { Alignment = StringAlignment.Center };
-            using var shadow = new SolidBrush(Color.FromArgb(220, 15, 6, 11));
-            using var notice = new SolidBrush(Color.FromArgb(230, 255, 155, 146));
-            g.DrawString(text, font, shadow, 116, 43, format);
-            g.DrawString(text, font, notice, 116, 42, format);
-        }
-        private static void DrawFire(Graphics g, Brush ink, Pen pen, WristFireMode mode)
-        {
-            if (mode == WristFireMode.Alternate)
-            {
-                g.DrawPolygon(pen, new PointF[] { new(183, 18), new(191, 27), new(183, 36), new(175, 27) });
-                return;
-            }
-            int count = mode switch { WristFireMode.Single => 1, WristFireMode.Burst => 3, WristFireMode.Auto => 5, _ => 0 };
-            for (int i = 0; i < count; i++)
-            {
-                float x = 184 + (i - (count - 1) * 0.5f) * 7;
-                g.FillPolygon(ink, new PointF[] { new(x, 18), new(x + 2.6f, 22), new(x + 2.6f, 33), new(x - 2.6f, 33), new(x - 2.6f, 22) });
-            }
-        }
-
         private static void DrawStatus(Graphics g, Brush ink, Pen pen, int icon, float x, float y)
         {
             var placement = g.Save();
@@ -186,4 +166,10 @@ internal static unsafe partial class Program
         }
     }
 }
+
+
+
+
+
+
 

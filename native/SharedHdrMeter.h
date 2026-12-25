@@ -1,4 +1,4 @@
-// The two independent draws must use one luminance measurement for both eyes.
+﻿// The two independent draws must use one luminance measurement for both eyes.
 // Retail DX11 HDR calls the luminance reduction and then updates an eight-texture exposure ring.
 typedef void (*HdrMeterFn)(void*);
 static HdrMeterFn g_measureHdrLuminance;
@@ -15,6 +15,7 @@ static unsigned char* g_hdrPreparedThunk;
 static bool g_hdrSharePreparedExposure;
 static __declspec(thread) int g_hdrPreparedEye;
 static __declspec(thread) bool g_hdrPreparedLeftMeasured;
+#include "StereoDecalLists.h"
 
 static const unsigned char kPreparedHdrDraws[2][5] = {
     {0xE8, 0x7C, 0xD9, 0xFD, 0xFF},
@@ -94,19 +95,68 @@ static void UpdateSharedHdrMeter(void* hdr)
     else if (g_dualPass == 1 && g_dualThread == GetCurrentThreadId()) ++g_hdrLeftMeasurements;
 }
 
+extern "C" void AABegin(void*,int); extern "C" void AAEnd();
+// Same render-thread IConsole access as the native VR near-geometry control.
+// q_ShaderPostProcess=1 merges blur at half size. At 3 the object vector
+// and standalone blur passes are available independently of the user's spec.
+extern "C" bool AAConfigurePost(bool temporal,float* seen){
+    static bool owned=false;
+    static float saved=0;
+    void* quality=CampaignRenderVariable("q_ShaderPostProcess");
+    void* motion=CampaignRenderVariable("r_MotionBlur");
+    void* shutter=CampaignRenderVariable("r_MotionBlurShutterSpeed");
+    if(!quality || !motion || !shutter)return false;
+    auto read=[](void* v){return ((float (*)(void*))(*(void***)v)[3])(v);};
+    auto set=[&](void* v,float x){
+        if(read(v)!=x)((void (*)(void*,float))(*(void***)v)[6])(v,x);
+        return read(v)==x;
+    };
+    float q=read(quality);seen[0]=q;
+    if(owned && q!=3.f)owned=false; // graphics profile or level reset
+    bool ok=true;
+    if(temporal && q!=3.f){
+        saved=q;owned=set(quality,3.f);ok=owned;
+    }
+    if(temporal && ok){
+        ok=set(shutter,2.f) && set(motion,2.f);
+    }
+    if(!temporal || !ok){
+        bool noBlur=set(motion,0.f);
+        bool noShutter=set(shutter,0.f);
+        if(owned && read(quality)==3.f && set(quality,saved))owned=false;
+        ok=ok && noBlur && noShutter;
+    }
+    seen[1]=read(quality);seen[2]=read(motion);seen[3]=read(shutter);
+    return ok;
+}
 static void ObservePreparedHdrDraw(void* renderer, void* state, int flags)
 {
     const int eye = _ReturnAddress() == g_hdrPreparedSites[0] + 5 ? 1 : 2;
     const int previous = g_hdrPreparedEye;
     g_hdrPreparedEye = CampaignPresentationIsFlat() ? 0 : eye;
     if (eye == 1) g_hdrPreparedLeftMeasured = false;
+    if(g_hdrPreparedEye==1) SynchronizeNativeTargets(renderer);
     if (g_preparedLightLog && eye == 1)
     {
         memset(g_preparedLightStats, 0, sizeof(g_preparedLightStats));
         g_preparedLightsFinished = false;
     }
     CapturePreparedHdrExposure(g_hdrPreparedEye, true);
+    AABegin(g_stereoFrameContext,g_hdrPreparedEye);
+    g_stereoDecalPair.visit(g_rendererProbeModule,renderer,g_hdrPreparedEye,false);
     g_hdrPreparedDraw(renderer, state, flags);
+    g_stereoDecalPair.visit(g_rendererProbeModule,renderer,g_hdrPreparedEye,true);
+    AAEnd();
+    if (g_hdrPreparedEye && sight124::key && g_stereoFrameContext &&
+        (sight124::eyes & (1<<(eye-1))) && g_stereoPresentModule)
+    {
+        ULONG_PTR tex=0,wrap=0,res=0;
+        if(SafePeek(g_stereoPresentModule+0x3D7770,&tex) && tex &&
+           SafePeek((unsigned char*)tex+0x28,&wrap) && wrap &&
+           SafePeek((const void*)wrap,&res) && res &&
+           SightDepth124(g_stereoFrameContext,(void*)res,eye-1,&sight124::pair[eye-1]))
+            sight124::ready|=1<<(eye-1);
+    }
     CapturePreparedHdrExposure(g_hdrPreparedEye, false);
     if (g_preparedLightLog && g_hdrPreparedEye == 2) g_preparedLightsFinished = true;
     g_hdrPreparedEye = previous;

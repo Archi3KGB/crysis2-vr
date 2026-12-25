@@ -10,13 +10,14 @@ internal static unsafe partial class Program
         return Encode(index) | (Encode(thumb) << 9);
     }
 
-    private readonly record struct ScopeMount(Vector3 Offset, float Diameter, uint Kind);
+    private readonly record struct ScopeMount(Vector3 Offset, float Diameter, uint Kind, Vector3 ReflexTarget = default,float ViewScale = 1);
     private readonly record struct WeaponMenuMounts(Vector3 Sight, Vector3 Barrel, Vector3 Underbarrel, Vector3 Selector, Vector3 Magazine);
 
     private readonly record struct MenuHandPose(Vector3[] Joints, Pose PointingRay)
     {
         public const int JointCount = RenderedMenuHand.JointCount;
         public Vector3 IndexTip => Joints[8];
+        public Vector3 PinkyPad => Joints[18];
     }
 
     private sealed class RiflePosePublisher : IDisposable
@@ -26,8 +27,13 @@ internal static unsafe partial class Program
         private const int MarineArmsFlag = 1 << 25;
         private const int MenuPointingFlag = 1 << 26;
         private const int LeftSaluteFlag = 1 << 27;
-        private readonly MemoryMappedFile map = MemoryMappedFile.CreateOrOpen(@"Local\Crysis2-ArmsVehicle-Rifle-v9", 640);
-        private readonly Mutex gate = new(false, @"Local\Crysis2-ArmsVehicle-RifleLock-v9");
+        private const int ScarabReloadFlag = 1 << 28;
+        private const int HoldingMagazineFlag = 1 << 29;
+        private const int LeftPinchFlag = 1 << 30;
+        private const int FreeRightHandFlag = 1 << 7;
+        private const int ReleaseItemFlag = 1 << 31;
+        private readonly MemoryMappedFile map = MemoryMappedFile.CreateOrOpen(@"Local\Crysis2-ArmsVehicle-Rifle-Scene21", 984);
+        private readonly Mutex gate = new(false, @"Local\Crysis2-ArmsVehicle-RifleLock-Scene21");
         private readonly MemoryMappedViewAccessor view;
         private bool active;
         private WeaponSupport? lastSupport;
@@ -37,8 +43,72 @@ internal static unsafe partial class Program
         private long menuHandTick;
         private WeaponMenuMounts? menuMounts;
         private long menuMountTick;
+        private ScarabReloadMount? reloadMount;
+        private long reloadMountTick;
 
         public RiflePosePublisher() => view = map.CreateViewAccessor();
+
+        public ScarabReloadMount? ReadScarabReloadMount(long now)
+        {
+            try
+            {
+                if (gate.WaitOne(0))
+                {
+                    try
+                    {
+                        reloadMountTick = view.ReadInt64(648);
+                        uint item = view.ReadUInt32(656), ammo = view.ReadUInt32(636);
+                        Vector3 socket = new(view.ReadSingle(624), view.ReadSingle(628), view.ReadSingle(632));
+                        if (item != view.ReadUInt32(568) || !(socket.LengthSquared() is > 0.0001f and < 0.64f))
+                            socket = new(0, -0.04f, -0.15f);
+                        long boltTick = view.ReadInt64(864);
+                        Vector3 bolt = new(view.ReadSingle(876), view.ReadSingle(880), view.ReadSingle(884));
+                        Vector3? boltOffset = item == view.ReadUInt32(872) && boltTick > 0 &&
+                            Math.Max(now, Environment.TickCount64) - boltTick < 160 &&
+                            bolt.LengthSquared() is > 0.0001f and < 0.64f ? bolt : null;
+                        long drawTick = view.ReadInt64(560);
+                        // Last word of the existing 952-byte sample. Only accept the
+                        // object's own draw. Older renderers leave the word zero.
+                        uint visual = item != 0 && item == view.ReadUInt32(568) && drawTick > 0
+                            ? view.ReadUInt32(948) : 0;
+                        float? progress = (visual & 2) != 0 && drawTick == boltTick && boltOffset.HasValue &&
+                            (visual >> 2) <= 1000 ? (visual >> 2) * .001f : null;
+                        // The unused first visual slot now contains the renderer's
+                        // local grip fit. Require its owner, tag and a recent sample.
+                        Vector3? palmOffset = null;
+                        long fitTick = view.ReadInt64(680);
+                        if (view.ReadUInt32(688) == 0x54494647u && view.ReadUInt32(676) == item &&
+                            fitTick > 0 && fitTick <= now + 16 && now - fitTick < 150)
+                        {
+                            Vector3 v = new(view.ReadSingle(664), view.ReadSingle(668), view.ReadSingle(672));
+                            if (v.X is > .012f and < .085f && v.LengthSquared() < .0121f) palmOffset = v;
+                        }
+                        DockShape? shape = null;
+                        if (item != 0 && item == view.ReadUInt32(900) && item == view.ReadUInt32(568) &&
+                            drawTick > 0 && Math.Max(now, Environment.TickCount64) - drawTick < 125)
+                        {
+                            var half = new Vector3(view.ReadSingle(904), view.ReadSingle(908), view.ReadSingle(912));
+                            var center = new Vector3(view.ReadSingle(916), view.ReadSingle(920), view.ReadSingle(924));
+                            var orientation = new Quaternion(view.ReadSingle(928), view.ReadSingle(932),
+                                view.ReadSingle(936), view.ReadSingle(940));
+                            if (half.X > 0 && half.Y > 0 && half.Z > 0 && half.LengthSquared() < 0.25f &&
+                                center.LengthSquared() < 6.25f && orientation.LengthSquared() is > 0.98f and < 1.02f)
+                                shape = new(item, drawTick, half, center, Quaternion.Normalize(orientation));
+                        }
+                        int capacity = (int)((ammo >> 20) & 127), loaded = (int)((ammo >> 10) & 1023), reserve = (int)(ammo & 1023);
+                        reloadMount = item != 0 && capacity is >= 5 and <= 100 && loaded <= capacity + 1
+                            ? new(item, socket, capacity, loaded, reserve, (ammo & (1u << 30)) != 0,
+                                (ammo & (1u << 31)) != 0, boltOffset, (ammo & (1u << 29)) != 0, shape, view.ReadUInt32(896),
+                                boltOffset.HasValue ? view.ReadUInt32(944) : 0u, boltTick,
+                                (visual & 1) != 0, drawTick, progress, palmOffset) : null;
+                    }
+                    finally { gate.ReleaseMutex(); }
+                }
+            }
+            catch (AbandonedMutexException) { gate.ReleaseMutex(); reloadMount = null; }
+            now = Math.Max(now, Environment.TickCount64);
+            return reloadMountTick > 0 && now >= reloadMountTick && now - reloadMountTick < 125 ? reloadMount : null;
+        }
 
         public WeaponMenuMounts? ReadWeaponMenuMounts(long now)
         {
@@ -128,7 +198,8 @@ internal static unsafe partial class Program
                 float diameter = view.ReadSingle(252);
                 uint kind = view.ReadUInt32(256);
                 return kind is 1 or 2 or 3 && offset.LengthSquared() <= 0.25f && diameter is >= 0.018f and <= 0.06f
-                    ? new ScopeMount(offset, diameter, kind) : null;
+                    ? new ScopeMount(offset, diameter, kind, kind == 3
+                        ? new Vector3(view.ReadSingle(968), view.ReadSingle(972), view.ReadSingle(976)) : default, kind==3 ? view.ReadSingle(980) : 1f) : null;
             }
             finally { gate.ReleaseMutex(); }
         }
@@ -146,7 +217,7 @@ internal static unsafe partial class Program
                 lastSupportTick = tick;
                 return lastSupport = SupportIsFresh(tick, now) && item != 0 &&
                     style is SupportStyle.Foregrip or SupportStyle.Pistol &&
-                    offset.LengthSquared() is >= 0.0036f and <= 0.64f ? new WeaponSupport(item, offset, style) : null;
+                    offset.LengthSquared() is >= 0.0036f and <= 0.64f ? new WeaponSupport(item, offset, style, GuidedSwarm(now)) : null;
             }
             finally { gate.ReleaseMutex(); }
         }
@@ -179,6 +250,13 @@ internal static unsafe partial class Program
                 ? new NativeStance(eyeMeters, mode == 2) : null;
         }
 
+        public readonly SceneGrips Scenery=new();
+        public uint SceneContact(long now)
+        {
+            ulong sample=view.ReadUInt64(960);
+            return unchecked((uint)now-(uint)(sample>>32))<=100 ? (uint)sample:0;
+        }
+
         public uint ReadHeldGrab(long now)
         {
             ulong sample = view.ReadUInt64(264);
@@ -194,8 +272,14 @@ internal static unsafe partial class Program
             return tick > 0 && tick <= now && now - tick <= 160 ? (VehicleSeat)(sample & 7) : null;
         }
 
+        public bool GuidedSwarm(long now)
+        {
+            uint tick = view.ReadUInt32(956);
+            return tick != 0 && unchecked((uint)now - tick) <= 120;
+        }
         public bool ReadUnarmed(long now) => ReadStanceFlag(now, 0x4000);
         public bool ReadGrenadesAvailable(long now) => ReadStanceFlag(now, 0x8000);
+        public uint ReadBeltGrenadeCount() => view.ReadUInt32(860);
 
         private bool ReadStanceFlag(long now, uint flag)
         {
@@ -223,9 +307,13 @@ internal static unsafe partial class Program
         public void Write(float[] matrix, float[] hands = null, uint supportingItem = 0, float rightSqueeze = 0, float leftSqueeze = 0,
             int armReachCm = 0, System.Numerics.Vector3? headOffset = null, int characterSize = 0, bool inspection = false,
             bool holdingGrenade = false, float? roomTurnCameraYaw = null, bool showFullBody = false, bool marineArms = false,
-            uint rightFingers = 0, uint leftFingers = 0, int standingEyeCm = 0, bool menuPointing = false, bool leftSalute = false)
+            uint rightFingers = 0, uint leftFingers = 0, int standingEyeCm = 0, bool menuPointing = false, bool leftSalute = false,
+            bool scarabManualReload = false, ScarabReloadCommand reload = default,
+            float[] inventoryTransforms = null, uint inventoryMask = 0, uint droppedItem = 0,
+            float boltProgress = 0, uint boltGripItem = 0, bool leftPinch = false, uint heldItem = 0,
+            bool freeRightHand = false, uint releaseItem = 0)
         {
-            bool hasSample = matrix != null || hands != null;
+            bool hasSample = matrix != null || hands != null || inventoryMask != 0;
             if (!hasSample && !active) return;
             try { if (!gate.WaitOne(0)) return; }
             catch (AbandonedMutexException) { }
@@ -238,11 +326,23 @@ internal static unsafe partial class Program
                     int bodyScale = Math.Clamp(characterSize, 0, VrFitProfile.MaxCharacterSize) << 16;
                     int flags = (inspection ? 8 : 0) | (matrix == null ? HandsOnly : 0) | (hands == null ? 0 :
                         bodyScale | reach | (armReachCm > 0 ? 16 : 0) | 1);
+                    if (matrix != null && hands != null && !inspection)
+                    {
+                        if (freeRightHand && supportingItem != 0) flags |= FreeRightHandFlag;
+                        else if (releaseItem != 0 && supportingItem == 0)
+                        {
+                            flags |= ReleaseItemFlag;
+                            supportingItem = releaseItem;
+                        }
+                    }
                     if (holdingGrenade && hands != null) flags |= 64;
                     if (showFullBody && hands != null) flags |= ShowFullBodyFlag;
                     if (marineArms && hands != null) flags |= MarineArmsFlag;
                     if (menuPointing && hands != null) flags |= MenuPointingFlag;
                     if (leftSalute && hands != null) flags |= LeftSaluteFlag;
+                    if (scarabManualReload) flags |= ScarabReloadFlag;
+                    if (leftPinch && hands != null && scarabManualReload && boltGripItem != 0) flags |= LeftPinchFlag;
+                    if (hands != null && (inventoryMask & 4u) != 0) flags |= HoldingMagazineFlag;
                     if (hands != null && headOffset is System.Numerics.Vector3 head)
                     {
                         flags |= 4;
@@ -250,6 +350,7 @@ internal static unsafe partial class Program
                         view.Write(132, head.Y);
                         view.Write(136, head.Z);
                     }
+                    view.Write(952, hands!=null && !inspection?Scenery.Request:0u);
                     view.Write(56, flags);
                     uint right = (uint)MathF.Round(Math.Clamp(rightSqueeze, 0, 1) * 65535);
                     uint left = (uint)MathF.Round(Math.Clamp(leftSqueeze, 0, 1) * 65535);
@@ -261,6 +362,20 @@ internal static unsafe partial class Program
                     view.Write(216, hands != null ? rightFingers : 0u);
                     view.Write(220, hands != null ? leftFingers : 0u);
                     view.Write(224, hands != null && standingEyeCm is >= 85 and <= 235 ? standingEyeCm : 0);
+                    view.Write(640, scarabManualReload ? reload.Item : 0u);
+                    view.Write(644, scarabManualReload ? reload.Value : 0u);
+                    view.Write(888, scarabManualReload ? boltProgress : 0f);
+                    view.Write(892, scarabManualReload ? boltGripItem : 0u);
+                    // Slot zero's first seven words are written by the native glove solver.
+                    // Publish the owner of this exact visual sample with the gesture.
+                    view.Write(692, (inventoryMask & 4u) != 0 ? heldItem : 0u);
+                    view.Write(660, inventoryMask);
+                    if (inventoryMask != 0)
+                    {
+                        // Leave slot zero intact.
+                        view.WriteArray(712, inventoryTransforms, 12, 36);
+                        view.Write(856, droppedItem);
+                    }
                 }
                 view.Write(0, hasSample ? Environment.TickCount64 : 0L);
                 active = hasSample;
@@ -277,3 +392,4 @@ internal static unsafe partial class Program
         }
     }
 }
+

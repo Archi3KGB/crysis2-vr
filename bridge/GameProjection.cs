@@ -26,6 +26,7 @@ internal static unsafe partial class Program
 
     private sealed class GameProjection : IDisposable
     {
+        private uint xrFormat;
         private readonly nint instance, session, device, context;
         private readonly TestPadEyeBridge bridge;
         private readonly bool paced;
@@ -35,8 +36,14 @@ internal static unsafe partial class Program
         private readonly bool sharpenScene = Environment.GetCommandLineArgs().Contains("--sharpen-scene");
         private readonly bool linearCapture = Environment.GetCommandLineArgs().Contains("--linear-capture");
         private SceneSharpening sharpening;
+        private StereoSmaa smaa;
+        private bool smaaFailed;
+        public float VisorTime = -1;
+        public bool EnableSmaa { get; set; }
+        public bool IsTemporalAA { get; set; }
+        public int Sharpness { get; set; } = 100;
         private readonly string stereoCaptureDirectory = StereoPairCapture.ReadOption();
-        private StereoPairCapture stereoCapture;
+        private StereoPairCapture stereoCapture; private readonly SaveFrame saveFrame=new();
         private readonly bool grabCapture = Environment.GetCommandLineArgs().Contains(StereoPairCapture.GrabOption);
         private long grabCaptureUntil;
         public void ObserveGrabForCapture(uint held, long now)
@@ -96,6 +103,7 @@ internal static unsafe partial class Program
         private WeaponMenuSceneDepth menuDepth;
         public WeaponMenuSceneDepth PresentedMenuDepth => menuDepth?.Eyes.HasValue == true ? menuDepth : null;
         public EyeView PresentedLeftView => presented.Left;
+        public EyeView PresentedRightView => presented.Right;
         public Vector2 MovementHeading => bridge.MovementHeading;
         public Quaternion? BodyHeading => bridge.BodyHeading;
         public float? RoomTurnCameraYaw
@@ -174,6 +182,8 @@ internal static unsafe partial class Program
             while (order.Count > 128) recent.Remove(order.Dequeue());
         }
 
+        public void PairWithHands() => bridge.DeferForHands=true;
+        public void FlushEyes() => bridge.FlushEyes();
         public bool Prepare(nint space, ProjectionLayer* layer, ProjectionView* views,
             Pose? scopeWeapon = null, ScopeMount? scopeOptic = null)
         {
@@ -216,7 +226,7 @@ internal static unsafe partial class Program
                         sharpening = new SceneSharpening(device, context, source.Resource, (uint)source.Width, (uint)source.Height, linearCapture);
                         Console.WriteLine(linearCapture
                             ? "Fixed display curve active for the linear capture."
-                            : "Scene sharpening active at the original stereo frame size.");
+                            : "Scene processing resources initialized at the original stereo frame size.");
                     }
                     catch (COMException error)
                     {
@@ -231,8 +241,10 @@ internal static unsafe partial class Program
 
             lab?.Poll();
             lab?.ReadMirror();
-            stereoCapture?.ReadPending();
-            if (source.TryAcquire())
+            stereoCapture?.ReadPending(); saveFrame.Poll(context);
+            ConfigureSmaa();
+            // Allow a just-finishing stereo pair up to 1 ms before reusing an old frame.
+            if (source.TryAcquire(paced && live && bridge.DeferForHands && uploaded ? 1u : 0u))
             {
                 try
                 {
@@ -379,11 +391,8 @@ internal static unsafe partial class Program
             };
         }
 
-        public Vector2? DesktopMenuPoint(Quad panel, Pose aim)
-        {
-            if (PointAtPanel(panel.Pose,aim,panel.Width,panel.Height,out _) is not Vector2 point) return null;
-            return new(point.X,(panel.Image.Y+point.Y*panel.Image.Height)/source.Height);
-        }
+        public Vector2 DesktopMenuPoint(Quad panel, Vector2 point)
+            => new(point.X, (panel.Image.Y + point.Y * panel.Image.Height) / source.Height);
 
         public void ResetCinema() => cinemaScreen = null;
 
@@ -496,6 +505,33 @@ internal static unsafe partial class Program
             scopeReticle.Prepare(space, pose, size, panel + 1);
         }
 
+        private void ConfigureSmaa()
+        {
+            if (!EnableSmaa || linearCapture)
+            {
+                smaa?.Dispose();
+                smaa = null;
+                smaaFailed = false;
+                return;
+            }
+            if (smaa != null || smaaFailed) return;
+            try
+            {
+                smaa = new StereoSmaa(device, context, source.Width, source.Height, source.Format);
+                Console.WriteLine($"SMAA 1x High ready, {source.Width / 2} x {source.Height} per eye.");
+            }
+            catch (Exception e) when (e is COMException or ArgumentException or InvalidDataException or InvalidOperationException or OutOfMemoryException)
+            {
+                SmaaFallback(e);
+            }
+        }
+        private void SmaaFallback(Exception e)
+        {
+            smaa?.Dispose();
+            smaa = null;
+            smaaFailed = true;
+            Console.Error.WriteLine($"SMAA unavailable. Using original scene path. {e.Message}");
+        }
         private void OpenImages()
         {
             Check(xrEnumerateSwapchainFormats(session, 0, out uint count, null), "Projection format count", instance);
@@ -508,9 +544,10 @@ internal static unsafe partial class Program
                 throw new InvalidOperationException("No OpenXR format compatible with the game backbuffer.");
             SwapchainInfo info = new()
             {
-                Type = 9, Usage = 0x10, Format = format, Samples = 1, Width = (uint)source.Width,
+                Type = 9, Usage = ImageUsage, Format = format, Samples = 1, Width = (uint)source.Width,
                 Height = (uint)source.Height, Faces = 1, ArraySize = 1, Mips = 1
             };
+            xrFormat=(uint)format;
             Check(xrCreateSwapchain(session, &info, out chain), "Projection swapchain", instance);
             Check(xrEnumerateSwapchainImages(chain, 0, out count, null), "Projection image count", instance);
             if (count == 0 || count > 64) throw new InvalidOperationException("Unexpected projection image count.");
@@ -530,11 +567,29 @@ internal static unsafe partial class Program
             {
                 nint image = images[index].Texture;
                 bool immersive = !source.Scoped && !source.Flat;
-                bool sharpen = immersive && sharpening != null && (EnableSharpening || linearCapture) && lab?.Settings.Sharpen != false;
-                if (sharpen) sharpening.CopySharpened(image);
-                else source.CopyAcquired(context, image);
+                bool sharpen = immersive && sharpening != null && ((EnableSharpening && Sharpness > 0) || linearCapture) && lab?.Settings.Sharpen != false;
+                bool filtered = false;
+                bool visor=immersive && sharpening!=null && VisorTime>=0;
+                if(visor) sharpening.CopySharpened(0,strength:0,visor:VisorTime);
+                if (immersive && smaa != null)
+                {
+                    try
+                    {
+                        smaa.Render(visor ? sharpening.VisorOutput : source.Resource, image, EnableSharpening && lab?.Settings.Sharpen != false ? Sharpness : 0);
+                        filtered = true;
+                    }
+                    catch (Exception e) when (e is COMException or InvalidOperationException or ArgumentException or OutOfMemoryException)
+                    { SmaaFallback(e); }
+                }
+                if (!filtered)
+                {
+                    if(visor)sharpening.CopyOutput(image);
+                    else if (sharpen) sharpening.CopySharpened(image, strength: Sharpness, temporal: IsTemporalAA);
+                    else source.CopyAcquired(context, image);
+                }
                 if (immersive)
                 {
+                    saveFrame.Capture(device,context,image,source.Width,source.Height,source.Format);
                     if (!grabCapture || (stereoCapture != null && Environment.TickCount64 <= grabCaptureUntil))
                         stereoCapture?.Queue(image, source.LastSerial, source.EyeKey);
                     lab?.Tap(device, context, source, image, CreateProjectionView(0, pair.Left).Image,
@@ -545,6 +600,7 @@ internal static unsafe partial class Program
                     var screen = new SubImage { Width = source.FlatImageWidth, Height = source.Height };
                     lab.Tap(device, context, source, image, screen, screen);
                 }
+                mixer?.Keep(chain,image,xrFormat);
                 if (lab?.Settings.FlushBeforeRelease == true)
                     ((delegate* unmanaged<nint, void>)(*(nint**)context)[111])(context);
             }
@@ -583,10 +639,13 @@ internal static unsafe partial class Program
             scopeLensUnavailable = false;
             lastCropSerial = 0;
             ImmersiveScopeFrame = false;
-            if (chain != 0) xrDestroySwapchain(chain);
-            stereoCapture?.Dispose();
+            if (chain != 0) { mixer?.Forget(chain); xrDestroySwapchain(chain); }
+            saveFrame.Dispose(); stereoCapture?.Dispose();
             stereoCapture=null;
             chain=0;
+            smaa?.Dispose();
+            smaa=null;
+            smaaFailed=false;
             sharpening?.Dispose();
             sharpening=null;
             source?.Dispose();
@@ -594,4 +653,7 @@ internal static unsafe partial class Program
         }
     }
 }
+
+
+
 

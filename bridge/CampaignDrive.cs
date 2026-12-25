@@ -13,6 +13,7 @@ internal static unsafe partial class Program
         public int Milliseconds { get; set; }
         public float Yaw { get; set; }
         public float YawSweep { get; set; }
+        public bool ScenePass {get;set;}
         public float Pitch { get; set; }
         public float WeaponYaw { get; set; }
         public float LeanX { get; set; }
@@ -134,9 +135,13 @@ internal static unsafe partial class Program
                 }
 
                 float sweepYaw = Math.Clamp(input.YawSweep, 0, 90) * MathF.Sin((now - changeAt) * MathF.Tau / 4000);
+                long stageTime=now-changeAt;
+                bool passScene=input.Sequence==110 && input.ScenePass;
+                float sceneYaw=passScene?(stageTime<7100?-6:-18):input.Yaw;
+                float scenePitch=passScene?(stageTime<7100?-27:-69):input.Pitch;
                 Quaternion rotation = calibrated
-                    ? Quaternion.CreateFromYawPitchRoll(Math.Clamp(input.Yaw + sweepYaw, -175, 175) * MathF.PI / 180,
-                        Math.Clamp(input.Pitch, -70, 65) * MathF.PI / 180, 0)
+                    ? Quaternion.CreateFromYawPitchRoll(Math.Clamp(sceneYaw + sweepYaw, -175, 175) * MathF.PI / 180,
+                        Math.Clamp(scenePitch, -70, 65) * MathF.PI / 180, 0)
                     : Quaternion.Identity;
                 float sway = calibrated ? Math.Clamp(input.LeanSway, 0, 0.08f) *
                     MathF.Sin((now - changeAt) * 0.017f) : 0;
@@ -194,7 +199,45 @@ internal static unsafe partial class Program
                 }
                 var left = new Pose { X = reach.X, Y = reach.Y, Z = reach.Z,
                     Qx = leftRotation.X, Qy = leftRotation.Y, Qz = leftRotation.Z, Qw = leftRotation.W };
-                if (input.StockHands)
+                if(input.Sequence==110)
+                {
+                    long ms=now-changeAt;
+                    bool l=ms is >=1200 and <5150 or >=7200 and <8480;
+                    bool r=ms is >=2400 and <3800 or >=6200 and <9320;
+                    float S(long t)=>Math.Clamp((ms-t)/420f,0,1);
+                    var lp=new Vector3(-.195f,-.55f,-.49f);
+                    var rp=new Vector3(.195f,-.55f,-.49f);
+                    lp.Y+=.29f*(S(1480)-S(4540)+S(7400)-S(8540));
+                    lp.X-=.055f*(S(1580)-S(3830));
+                    if (input.LeftHandOffset is {Length:3} otherProp)
+                        lp+=new Vector3(otherProp[0],otherProp[1],otherProp[2])*S(5560);
+                    rp.Y+=.25f*(S(2630)-S(3900)+S(6410)-S(8660));
+                    rp.X+=.055f*(S(6410)-S(8260));
+                    if(passScene){
+                        // Head-selected tray, both handoff directions, then drop beyond
+                        // the counter and look down to recover without crouching.
+                        l=ms is >=2700 and <5240 or >=8340 and <9610;
+                        r=ms is >=1210 and <3170 or >=4640 and <6520;
+                        var mid=new Vector3(0,-.256f,-.33f);
+                        var far=new Vector3(.216f,-.29f,-.542f);
+                        var homeL=new Vector3(-.251f,-.32f,-.165f);
+                        var homeR=new Vector3(.251f,-.32f,-.165f);
+                        lp=Vector3.Lerp(homeL,mid+new Vector3(-.046f,0,0),S(1900)-S(5510));
+                        rp=Vector3.Lerp(homeR,mid+new Vector3(.046f,0,0),S(1840)-S(3280)+S(3920));
+                        rp=Vector3.Lerp(rp,far,S(5680)-S(6640));
+                    }
+                    left=new Pose{X=lp.X,Y=lp.Y+position.Y,Z=lp.Z+position.Z,Qw=1};
+                    right=new Pose{X=rp.X,Y=rp.Y+position.Y,Z=rp.Z+position.Z,Qw=1};
+                    if(!headset.TryHandPose(head,right,handPoses.AsSpan(0,7)) ||
+                       !headset.TryHandPose(head,left,handPoses.AsSpan(7,7)))throw new Exception("Scene pose outside volume");
+                    uint contact=hands.SceneContact(stanceNow);
+                    hands.Scenery.PollScene(stanceNow,contact,true,true,true,(contact&128)!=0 || hands.ReadUnarmed(stanceNow),l,r,
+                        overlays.ActivePrompt(stanceNow));
+                    hands.Write(null,handPoses,0u,r?.71f:0,l?.71f:0,armReachCm:input.ArmReachCm,headOffset:headset.ArmHeadOffset(head),
+                        characterSize:input.CharacterSize,showFullBody:input.FullBody,standingEyeCm:input.StandingEyeCm,
+                        rightFingers:PackFingerInputs(r?.6f:0,r?.62f:0),leftFingers:PackFingerInputs(l?.6f:0,l?.62f:0));
+                }
+                else if (input.StockHands)
                 {
                     salute = default;
                     hands.Write(null, null, 0u, 0f, 0f);
@@ -365,6 +408,9 @@ internal static unsafe partial class Program
                         var panelState = drawSubtitles ? overlays.Read(captureNow, hands.ReadVehicleSeat(captureNow)) with
                             { Equipment = default, Status = default } : default;
                         if (!drawOverlays) panelState = new CampaignInterfaceFrame(CampaignPrompt.None, 0, "", Subtitle: panelState.Subtitle);
+                        renderedOverlay=panelState;
+                        int sceneHint=drawOverlays?CampaignInterfaceLayout.PropHint(panelState.Prompt,hands.Scenery.Hint):0;
+                        if(sceneHint!=0)panelState=panelState with {SceneHint=sceneHint,Prompt=sceneHint==8?CampaignPrompt.None:CampaignPrompt.Grab};
                         if (panelState.Prompt != CampaignPrompt.None || panelState.Zoom > 0 ||
                             panelState.AmmoPickup || !string.IsNullOrWhiteSpace(panelState.Notice) ||
                             !string.IsNullOrWhiteSpace(panelState.Subtitle))
@@ -375,7 +421,6 @@ internal static unsafe partial class Program
                             graphics.DrawImage(panel, x0, y0, width, height);
                             graphics.DrawImage(panel, x0 + eyeWidth, y0, width, height);
                         }
-                        renderedOverlay = panelState;
                         if (input.WeaponMenuHand && attachmentBridge.StockHidden && source.MenuHand is RenderedMenuHand menuHand &&
                             menuViews.TryGetValue(source.EyeKey, out var menuView) &&
                             attachmentBridge.Read(captureNow) is { IsWeapon: true } weaponMenu)

@@ -44,13 +44,54 @@ struct RiflePoseSample
     ULONGLONG menuMountTick;
     DWORD menuMountItem, menuMountHelpers;
     float menuMounts[5][3]; // sight, barrel, underbarrel, selector, magazine in tracked-grip space
+    DWORD scarabReloadAmmo; // Bolt open, magazine out, Nova, then capacity, total in weapon and reserve.
+    DWORD scarabReloadItem, scarabReloadCommand;
+    ULONGLONG scarabSampleTick;
+    DWORD scarabSampleItem, inventoryPropMask;
+    float inventoryPropTransforms[4][12]; // Slot 0: native fit words 0..6, bridge visual owner at word 7.
+    DWORD ejectedPropItem, beltGrenadeCount;
+    ULONGLONG scarabBoltTick;
+    DWORD scarabBoltItem;
+    float scarabBoltOffset[3];
+    float scarabBoltProgress;
+    DWORD scarabBoltGripItem;
+    DWORD slideAck, dockItem;
+    float dockHalf[3], dockCenter[3], dockRotation[4];
+    DWORD sliderContact, visualGesture;
+    DWORD sceneryRequest; volatile LONG guidedTick;
+    volatile LONG64 sceneryContact;
+    float reflexTarget[3]; // Glass to predicted surface, OpenXR axes in weapon space.
+    DWORD reflexReserved;
 };
-C_ASSERT(sizeof(RiflePoseSample) == 640);
+C_ASSERT(sizeof(RiflePoseSample) == 984);
+C_ASSERT(FIELD_OFFSET(RiflePoseSample, guidedTick) == 956);
+C_ASSERT(FIELD_OFFSET(RiflePoseSample, reflexTarget) == 968);
+C_ASSERT(FIELD_OFFSET(RiflePoseSample, sceneryContact) == 960);
+C_ASSERT(FIELD_OFFSET(RiflePoseSample, sliderContact) == 944);
+C_ASSERT(FIELD_OFFSET(RiflePoseSample, visualGesture) == 948);
+C_ASSERT(FIELD_OFFSET(RiflePoseSample, slideAck) == 896);
+C_ASSERT(FIELD_OFFSET(RiflePoseSample, dockRotation) == 928);
 C_ASSERT(FIELD_OFFSET(RiflePoseSample, menuHandPoints) == 280);
 C_ASSERT(FIELD_OFFSET(RiflePoseSample, menuPointingLine) == 532);
 C_ASSERT(FIELD_OFFSET(RiflePoseSample, menuMounts) == 576);
+C_ASSERT(FIELD_OFFSET(RiflePoseSample, scarabReloadAmmo) == 636);
+C_ASSERT(FIELD_OFFSET(RiflePoseSample, scarabReloadItem) == 640);
+C_ASSERT(FIELD_OFFSET(RiflePoseSample, scarabReloadCommand) == 644);
+C_ASSERT(FIELD_OFFSET(RiflePoseSample, scarabSampleTick) == 648);
+C_ASSERT(FIELD_OFFSET(RiflePoseSample, scarabSampleItem) == 656);
+C_ASSERT(FIELD_OFFSET(RiflePoseSample, inventoryPropTransforms) == 664);
+C_ASSERT(FIELD_OFFSET(RiflePoseSample, inventoryPropTransforms) + 7 * sizeof(float) == 692);
+C_ASSERT(FIELD_OFFSET(RiflePoseSample, ejectedPropItem) == 856);
+C_ASSERT(FIELD_OFFSET(RiflePoseSample, beltGrenadeCount) == 860);
+C_ASSERT(FIELD_OFFSET(RiflePoseSample, scarabBoltTick) == 864);
+C_ASSERT(FIELD_OFFSET(RiflePoseSample, scarabBoltProgress) == 888);
+static const DWORD g_freeRightHand = 1u << 7;
+static const DWORD g_releaseItem = 1u << 31;
 static const DWORD g_rifleMenuPointing = 1u << 26;
 static const DWORD g_rifleLeftSalute = 1u << 27;
+static const DWORD g_rifleScarabReload = 1u << 28;
+static const DWORD g_rifleHoldingMagazine = 1u << 29;
+static const DWORD g_rifleLeftPinch = 1u << 30; // Render only. Never synthesize a grip input.
 static const DWORD g_rifleHandsOnly = 32;
 static const DWORD g_rifleHoldingGrenade = 64;
 
@@ -96,6 +137,7 @@ struct TrackedRifleSlot
     DWORD magnifier;
     bool sniperScope;
     bool visualOnly;
+    bool swarmAim;
 };
 static TrackedRifleSlot g_rifleSlot;
 static ULONGLONG g_lastCampaignShot;
@@ -112,7 +154,7 @@ static bool ReadRiflePose(ULONGLONG& now)
     if (!g_rifleData && now >= g_nextRifleOpen)
     {
         g_nextRifleOpen = now + 250;
-        g_rifleMap = OpenFileMappingA(FILE_MAP_WRITE, FALSE, "Local\\Crysis2-ArmsVehicle-Rifle-v9");
+        g_rifleMap = OpenFileMappingA(FILE_MAP_WRITE, FALSE, "Local\\Crysis2-ArmsVehicle-Rifle-Scene21");
         if (g_rifleMap)
         {
             g_rifleData = (RiflePoseSample*)MapViewOfFile(g_rifleMap, FILE_MAP_WRITE, 0, 0, sizeof(RiflePoseSample));
@@ -299,19 +341,94 @@ static unsigned int CampaignHudFireMode(void* fireMode)
     return 0;
 }
 
-static void PublishCampaignEquipment(void* actor, void* item, DWORD beltItem, LONG64 now)
+// Cosmetic response to a confirmed HUD change, independent of any physical binding.
+struct CampaignThumbFlick
+{
+    void* item;
+    DWORD id;
+    int mode;
+    ULONGLONG sample, start;
+    void Observe(void* current, DWORD currentId, int value, ULONGLONG now)
+    {
+        const bool same = current && currentId && current == item && currentId == id &&
+            sample && now >= sample && now - sample < 210;
+        if (!same) start = 0;
+        else if (value != mode)
+        {
+            start = now;
+            if (CampaignWeaponAuditEnabled())
+            {
+                char line[125];
+                AppendTextFile("weapon-audit.log", line, sprintf(line,
+                    "VR thumb flick tick=%I64u item=%u previous=%d current=%d\n", now, currentId, mode, value));
+            }
+        }
+        item = current;
+        id = currentId;
+        mode = value;
+        sample = now;
+    }
+
+    float Weight(DWORD currentId, ULONGLONG now) const
+    {
+        if (!start || currentId != id || now < start || now - start >= 245) return 0;
+        const float ms = (float)(now - start);
+        const float t = ms < 80 ? ms / 80 : (245 - ms) / 165;
+        return t*t*(3 - 2*t);
+    }
+};
+static CampaignThumbFlick g_campaignThumbFlick = {};
+#include "CampaignInventoryProfiles.h"
+static unsigned g_inventoryIndex;
+static bool InventoryShapeAvailable(unsigned index);
+static void* g_scarabReloadItem;
+static DWORD g_scarabReloadAmmo;
+static const DWORD g_scarabMagazineOut = 1u << 30;
+static const DWORD g_scarabBoltOpen = 1u << 31;
+static const DWORD g_manualReloadNova = 1u << 29;
+
+static bool IsNovaReloadItem(void* item)
+{
+    return kInventoryProfiles[CampaignInventoryIndex(CampaignItemClass(item))].layout == InventoryCompact;
+}
+static bool NovaReloadModelAvailable();
+
+#include "ScarabMagazine.h"
+static DWORD g_scarabSlideAck;
+static void StartScarabDiscardEffect(DWORD itemId);
+#include "Mechanical.inl"
+#include "ScarabAmmo.h"
+
+static void PublishCampaignEquipment(void* actor, void* item, DWORD beltItem, LONG64 now, bool trackedReload = false)
 {
     if (!g_interfaceEnabled) return;
     static LONG64 next;
-    if (now < next) return;
+    static DWORD previousRequest;
+    const DWORD request = trackedReload && (g_riflePose.handFlags & g_rifleScarabReload)
+        ? g_riflePose.scarabReloadCommand : 0;
+    // A new UI transaction needn't wait for the next HUD refresh.
+    // Never publish a previous item's glove profile during a quick switch.
+    static DWORD lastInventoryId;
+    const DWORD currentId = item ? *(const DWORD*)((const unsigned char*)item + 0x10) : 0;
+    const bool changedItem = currentId != lastInventoryId;
+    if (!changedItem && now < next && (!request || request == previousRequest)) return;
+    lastInventoryId = currentId;
+    const unsigned previousProfile = g_inventoryIndex;
+    g_inventoryIndex = 0;
+    previousRequest = request;
     next = now + 65;
+    g_scarabReloadItem = NULL;
+    g_scarabReloadAmmo = 0;
 
     LONG64 ammo = 0;
     LONG64 suit = 0;
+    int belt = 0;
     int minRecharge = -1;
     unsigned int modes = 0;
+    int displayedMode = -1;
     const ULONG_PTR* actorTable = *(const ULONG_PTR**)actor;
     void* inventory = ((RifleGetObject)actorTable[0x1D0 / 8])(actor);
+    if (inventory && beltItem) belt = CampaignGrenadeAmmo(inventory, CampaignGrenadeMode(CampaignItemById(beltItem)));
     // Method order verified against the game's GetAmmoCount and GetNanoSuitEnergy script bindings.
     if (item && inventory)
     {
@@ -325,10 +442,9 @@ static void PublishCampaignEquipment(void* actor, void* item, DWORD beltItem, LO
             if (fireMode)
             {
                 const ULONG_PTR* methods = *(const ULONG_PTR**)fireMode;
-                const int magazine = ((int (*)(void*))methods[0x60 / 8])(fireMode);
+                int magazine = ((int (*)(void*))methods[0x60 / 8])(fireMode);
                 const int capacity = ((int (*)(void*))methods[0x68 / 8])(fireMode);
-                const int reserve = CampaignGrenadeAmmo(inventory, fireMode);
-                const int belt = beltItem ? CampaignGrenadeAmmo(inventory, CampaignGrenadeMode(CampaignItemById(beltItem))) : 0;
+                int reserve = ReadManualReloadReserve(inventory, fireMode, CampaignGrenadeAmmo(inventory, fireMode));
                 if (CampaignWeaponAuditEnabled())
                 {
                     static void* lastMode;
@@ -348,12 +464,71 @@ static void PublishCampaignEquipment(void* actor, void* item, DWORD beltItem, LO
                 }
                 if (capacity > 0 && magazine >= 0 && reserve >= 0 && belt >= 0)
                 {
+                    const char* itemClass = CampaignItemClass(item);
+                    const unsigned index = CampaignInventoryIndex(itemClass);
+                    const CampaignInventoryProfile& profile = kInventoryProfiles[index];
+                    const bool trackedProfile = profile.layout == InventoryTracked && InventoryShapeAvailable(index);
+                    const bool nova = profile.layout == InventoryCompact && NovaReloadModelAvailable();
+                    if ((trackedProfile || nova) && capacity >= 5 && capacity <= 100 && magazine <= capacity + 1)
+                    {
+                        const char* type = ((const char* (*)(void*))methods[51])(fireMode);
+                        if (type && (!_stricmp(type, "Single") || !_stricmp(type, "Burst") ||
+                            !_stricmp(type, "Rapid") || !_stricmp(type, "Automatic")) &&
+                            (nova || profile.embedded || ReadCampaignMagazineMesh(item)))
+                        {
+                            const DWORD state = UpdateScarabAmmo(item, weapon, inventory, fireMode, capacity,
+                                trackedReload, magazine, reserve);
+                            // Cover both the transition and the stock animation retries.
+                            // Return to normal HUD cadence once its startup window passes.
+                            static void* emptyOwner;
+                            static LONG64 watchUntil;
+                            if (trackedProfile && trackedReload && (g_riflePose.handFlags & g_rifleScarabReload))
+                            {
+                                if (magazine > 0) emptyOwner = NULL;
+                                else if (emptyOwner != item) { emptyOwner = item; watchUntil = now + 1600; }
+                                if ((magazine > 0 && magazine <= 2 && !state) || (!magazine && now < watchUntil))
+                                    next = now + 10;
+                            }
+                            g_scarabReloadItem = item;
+                            g_inventoryIndex = index;
+                            g_scarabReloadAmmo = state | (nova ? g_manualReloadNova : 0u) |
+                                (DWORD)(capacity << 20) | (DWORD)(magazine << 10) | (DWORD)min(reserve, 1023);
+                        }
+                    }
                     ammo = (now << 26) | ((LONG64)min(belt, 63) << 20) |
                         ((LONG64)min(reserve, 1023) << 10) | min(magazine, 1023);
                     modes = CampaignHudFireMode(fireMode);
+                    if (trackedProfile && modes) displayedMode = mode;
                 }
             }
         }
+    }
+
+    if (CampaignWeaponAuditEnabled() && (previousProfile != g_inventoryIndex || changedItem))
+    {
+        char line[154];
+        AppendTextFile("campaign_rifle.txt", line, sprintf(line,
+            "VR inventory class=%.36s profile=%.24s id=%u tick=%I64d\n", CampaignItemClass(item),
+            g_inventoryIndex ? kInventoryProfiles[g_inventoryIndex].name : "default", currentId, now));
+    }
+    g_campaignThumbFlick.Observe(displayedMode >= 0 ? item : NULL,
+        displayedMode >= 0 ? *(const DWORD*)((const unsigned char*)item + 0x10) : 0, displayedMode, now);
+    if (g_rifleData)
+    {
+        const DWORD lock = WaitForSingleObject(g_rifleMutex, 0);
+        if (lock == WAIT_OBJECT_0 || lock == WAIT_ABANDONED)
+        {
+            g_rifleData->scarabSampleTick = now;
+            g_rifleData->scarabSampleItem = g_scarabReloadItem
+                ? *(const DWORD*)((const unsigned char*)g_scarabReloadItem + 0x10) : 0;
+            g_rifleData->scarabReloadAmmo = g_scarabReloadAmmo;
+            g_rifleData->slideAck = g_scarabSlideAck;
+            g_rifleData->beltGrenadeCount = (DWORD)max(belt, 0);
+            ReleaseMutex(g_rifleMutex);
+        }
+        // One missed 65 ms publication would exceed the bridge's 125 ms
+        // freshness limit. Retry on the next frame without blocking rendering.
+        else if (trackedReload) next = now;
     }
 
     if (((int (*)(void*))actorTable[0x250 / 8])(actor) == 1 && ((bool (*)(void*))actorTable[0x390 / 8])(actor))
@@ -570,6 +745,7 @@ static bool SameRifleMatrix(const float* a, const float* b)
     return true;
 }
 
+static void* FindCampaignNamedEntity(const char* name);
 #include "CampaignArms.h"
 
 static void PublishWeaponSupport(ULONGLONG now, DWORD item, const WeaponGrip* grip)
@@ -780,16 +956,24 @@ static void UpdateCampaignHeadClearance(float* base, ULONGLONG now)
 }
 
 
+#include "GrenadeMotionPower.h"
+#include "Trace.inl"
+static bool motionEnabled, motionTrace;
+static void MotionLog(const char*);
 struct CampaignGrenadeThrow
 {
     void* actor;
-    DWORD item, shown;
+    DWORD item, shown, carrier;
     ULONGLONG handTick, drawnTick, waitingSince, requestedUntil, releaseAfter, acceptedUntil;
     ArmVector hand, drawnPoint, origin, direction;
     struct HandSample { ULONGLONG tick; ArmVector point; };
     HandSample samples[8];
     unsigned int sampleIndex, sampleCount;
     bool wasHeld, trackedDirection;
+    float motionFraction;
+    void* motionMode;
+    ULONGLONG motionRelease;
+    bool motionApplied, motionMatched;
     int ammoBefore;
     unsigned int stockFlags;
     float stockWorld[12], heldWorld[12];
@@ -826,7 +1010,7 @@ static ArmRotation CampaignGrenadeRotation(const float* base)
 {
     const float* left = g_riflePose.hands + 7;
     const ArmRotation hand(ArmVector(left[0], left[1], left[2]), left[3]);
-    return NormalizeArmRotation(ArmMatrixRotation(base) * hand * g_freeLeftWristPitch);
+    return NormalizeArmRotation(ArmMatrixRotation(base) * hand * g_freeWristPitch);
 }
 
 static ArmRotation CampaignGrenadeModelRotation(const ArmRotation& grip)
@@ -836,9 +1020,47 @@ static ArmRotation CampaignGrenadeModelRotation(const ArmRotation& grip)
     return grip * grenadeInGrip;
 }
 
+static const float g_campaignGrenadeModelCenterHeight = 0.06f;
+
 static ArmVector CampaignGrenadeCenter(const ArmRotation& grip, const ArmRotation& model, const ArmVector& palm)
 {
-    return palm + grip.Rotate(ArmVector(0.046f, 0.014f, 0.004f)) - model.Rotate(ArmVector(0, 0, 0.06f));
+    return palm + grip.Rotate(ArmVector(0.046f, 0.014f, -0.031f)) -
+        model.Rotate(ArmVector(0, 0, g_campaignGrenadeModelCenterHeight));
+}
+
+static bool CampaignHeldGripContact(const float* base, const ArmVector& palm, bool magazine, bool grenade,
+    CampaignGripContact& contact)
+{
+    ArmJoint model;
+    const bool nova = (g_scarabReloadAmmo & g_manualReloadNova) != 0;
+    const CampaignInventoryShape& shape = ActiveInventoryShape();
+    contact.palm = magazine && !nova && shape.palm.ready ? &shape.palm : NULL;
+    const CampaignGripBounds& magBounds = nova ? g_campaignNovaGripBounds : shape.bounds;
+    if (magazine && (g_riflePose.inventoryPropMask & 4u) && magBounds.Valid())
+    {
+        float world[12];
+        CampaignHeldMagazineMatrix(base, palm, world, nova);
+        model = ArmJoint(ArmMatrixRotation(world), ArmVector(world[3], world[7], world[11]));
+        contact.bounds = magBounds;
+        if (!nova)
+        {
+            contact.bounds.low = magBounds.low * g_rifleModelScale;
+            contact.bounds.high = magBounds.high * g_rifleModelScale;
+        }
+        contact.rounded = false;
+    }
+    else if (grenade && g_campaignFragGripBounds.Valid() &&
+        !_stricmp(CampaignItemClass(CampaignItemById(g_campaignGrenade.item)), "FragGrenades"))
+    {
+        const ArmRotation grip = CampaignGrenadeRotation(base);
+        const ArmRotation rotation = CampaignGrenadeModelRotation(grip);
+        model = ArmJoint(rotation, CampaignGrenadeCenter(grip, rotation, palm));
+        contact.bounds = g_campaignFragGripBounds;
+        contact.rounded = true;
+    }
+    else return false;
+    contact.modelFromWorld = model.Inverse();
+    return true;
 }
 
 static ArmVector CampaignGrenadeSwing(const CampaignGrenadeThrow& grenade, ULONGLONG tick)
@@ -922,14 +1144,17 @@ static void FinishCampaignGrenade(CampaignGrenadeThrow& grenade, void* actor, vo
     grenade.item = 0;
     grenade.drawnTick = grenade.waitingSince = grenade.requestedUntil = grenade.releaseAfter = grenade.acceptedUntil = 0;
     grenade.trackedDirection = false;
+    grenade.carrier=0;grenade.motionMode=NULL;grenade.motionRelease=0;grenade.motionMatched=false;
+    if(motionEnabled)grenade.sampleCount=grenade.sampleIndex=0;
 }
 
 static bool UpdateCampaignGrenade(void* actor, void* item, const float* base, DWORD available,
     bool visor, bool tracked, ULONGLONG now)
 {
     CampaignGrenadeThrow& grenade = g_campaignGrenade;
-    const bool handTracked = tracked && (g_riflePose.handFlags & 5) == 5;
+    TraceFlight(now); const bool handTracked = tracked && (g_riflePose.handFlags & 5) == 5;
     const bool held = handTracked && (g_riflePose.handFlags & g_rifleHoldingGrenade) != 0;
+    if (motionEnabled && !handTracked) grenade.sampleCount=grenade.sampleIndex=0;
     if (held && !grenade.wasHeld) grenade.sampleIndex = grenade.sampleCount = 0;
     if (handTracked && (held || grenade.wasHeld) && g_riflePose.tick != grenade.handTick)
     {
@@ -954,25 +1179,71 @@ static bool UpdateCampaignGrenade(void* actor, void* item, const float* base, DW
         if (!held || !available || visor) return false;
         void* carried = CampaignItemById(available);
         if (!CampaignGrenadeMode(carried)) return false;
-        if (item != carried && !SelectCampaignItem(actor, CampaignItemClass(carried))) return false;
+        const char* current=CampaignItemClass(item);
+        bool rifle=motionEnabled && item && current && !IsCampaignGrenadeItem(current) && !visor && *current &&
+            !strstr(current,"Fists") && !strstr(current,"PickAndThrow") && !strstr(current,"Binocular");
+        grenade.carrier=rifle ? *(DWORD*)((BYTE*)item+0x10) : 0;
+        if (!grenade.carrier && item != carried && !SelectCampaignItem(actor, CampaignItemClass(carried))) return false;
         const char* selected = CampaignItemClass(item);
         strncpy(grenade.previous, item != carried ? selected : "", sizeof(grenade.previous) - 1);
         grenade.actor = actor;
         grenade.item = available;
     }
 
+    if(grenade.carrier && (!item || CampaignItemById(grenade.carrier)!=item || available!=grenade.item)){
+        FinishCampaignGrenade(grenade,actor,item);
+        return false;
+    }
     if (request && request <= now && now - request <= 160 && !grenade.releaseAfter && !grenade.acceptedUntil)
     {
-        if (handTracked && now - grenade.handTick <= 95)
+        if (handTracked && now - grenade.handTick <= 95 && (!motionEnabled || !grenade.motionRelease))
         {
             const ArmRotation rotation = CampaignGrenadeRotation(base);
             const ArmVector baseOrigin(base[3], base[7], base[11]);
             const ArmVector localSwing = CampaignGrenadeSwing(grenade, grenade.handTick);
             const ArmVector swing = ArmWorldPoint(base, localSwing) - baseOrigin;
-            grenade.origin = grenade.drawnTick && now - grenade.drawnTick <= 95 ? grenade.drawnPoint :
+            if(motionTrace){char logSwing[160];sprintf(logSwing,"Swing %.4f velocity=%.4f,%.4f,%.4f\n",swing.Length(),swing.x,swing.y,swing.z);AppendTextFile("quest_movement.txt",logSwing,(int)strlen(logSwing));}grenade.origin = grenade.drawnTick && now - grenade.drawnTick <= 95 ? grenade.drawnPoint :
                 CampaignGrenadeCenter(rotation, CampaignGrenadeModelRotation(rotation), ArmWorldPoint(base, grenade.hand));
             grenade.direction = CampaignGrenadeAim(swing, rotation.Rotate(ArmVector(0,1,0)),
                 ArmVector(base[1], base[5], base[9]));
+            // Freeze one input sample in tracking space before the campaign animation starts.
+            if (motionEnabled)
+            {
+                C2VRGrenadeMotion::Swing result;
+                const C2VRGrenadeMotion::PowerTuning tuning = {0.65f, 3.0f};
+                if (!grenade.sampleCount || !C2VRGrenadeMotion::GetSwing(
+                    {swing.x,swing.y,swing.z},tuning,result) || result.speed>10.0f ||
+                    !UpgradeGameFocused() || !CampaignGrenadeMode(CampaignItemById(grenade.item)))
+                {
+                    MotionLog("Motion cancelled: no reliable swing.\n");
+                    FinishCampaignGrenade(grenade,actor,item);
+                    return false;
+                }
+                grenade.motionFraction=result.fraction;
+                grenade.motionRelease=now;
+                grenade.motionMode=CampaignGrenadeMode(CampaignItemById(grenade.item));
+                grenade.motionApplied=false;
+                grenade.motionMatched=false;
+                grenade.direction=ArmVector(result.direction.x,result.direction.y,result.direction.z);
+                char diagnostic[160];
+                sprintf(diagnostic,"Release %llu fraction=%.5f speed=%.4f\n",now,result.fraction,result.speed);
+                MotionLog(diagnostic);
+            }
+            if(grenade.carrier){
+                void* mode=CampaignGrenadeMode(CampaignItemById(grenade.item));
+                void* inv=((RifleGetObject)(*(const ULONG_PTR**)actor)[0x1D0/8])(actor);
+                grenade.ammoBefore=CampaignGrenadeAmmo(inv,mode);
+                if(motionEnabled && mode && grenade.ammoBefore>0 && UpgradeGameFocused() &&
+                   (*(ULONG_PTR**)mode)[96]==(ULONG_PTR)(g_rifleGame+0x2A9C70)){
+                    grenade.trackedDirection=true;
+                    grenade.acceptedUntil=now+160;
+                    bool ok=((bool(*)(void*))(g_rifleGame+0x2A9C70))(mode);
+                    char line[192];sprintf(line,"Offhand release %s ok=%d dt=%llu before=%d after=%d matched=%d\n",grenade.previous,ok,GetTickCount64()-now,grenade.ammoBefore,CampaignGrenadeAmmo(inv,mode),grenade.motionMatched);
+                    MotionLog(line);
+                }
+                FinishCampaignGrenade(grenade,actor,item);
+                return false;
+            }
             grenade.trackedDirection = true;
             grenade.requestedUntil = now + 1200;
         }
@@ -1146,6 +1417,10 @@ static void* CampaignRenderEntity(DWORD id)
     return entity && *(const void**)entity == g_rifleEntities + 0xC9680 ? entity : NULL;
 }
 
+#include "CampaignBeltProps.h"
+#include "Offhand.inl"
+#include "CampaignCarryArt.h"
+
 struct CampaignGrab
 {
     void* entity;
@@ -1273,7 +1548,7 @@ static ArmVector PlaceCampaignHeldActor(void* entity, DWORD id, const float* bas
     const ArmVector chest = CampaignShoulderOffset(0, scale);
     // Stand the visible neck in front of the player's body at a reachable height.
     // The entity root stays attached to the stock grab, so the enemy AI and release keep their native state.
-    const ArmVector away = heading*(0.45f*scale) - right*(0.11f*scale) + ArmVector(0, 0, chest.z + 0.05f);
+    const ArmVector away = heading*(0.56f*scale) - right*(0.29f*scale) + ArmVector(0, 0, chest.z + 0.05f);
     const ArmVector desired = eye + away;
     const bool first = held.id != id;
     float stock[12];
@@ -1481,15 +1756,53 @@ static void DrawMountedGunInWorld(void* actorEntity, void* item)
 
 #include "CampaignOpticAudit.h"
 #include "CampaignScopePlacement.h"
+#include "ScarabBolt.h"
 
-static void PublishWeaponMenuMounts(const float* base, float scale, ULONGLONG now)
+// Restrict selection to the exposed part of this frame's rendered prop.
+// Use the palm and first finger segments, not the extended pointer ray.
+static bool CampaignPropOverlapsHand(const CampaignForearmWorld& hand, const ArmRotation& inverse,
+    const ArmVector& center, const ArmVector& extent)
 {
-    if (!WeaponSetupIsOpen() || !g_rifleData || !g_rifleSlot.item) return;
+    const float pad = .016f * hand.menuHandScale;
+    const ArmVector half = extent + ArmVector(pad, pad, pad);
+    const ArmVector across = (hand.menuHand[5] + hand.menuHand[17]) * .5f;
+    const ArmVector heel = hand.menuHand[0] * .55f + across * .45f;
+    if (ScarabGloveOverlap(inverse.Rotate(heel - center), inverse.Rotate(across - center), half)) return true;
+    for (int i = 5; i <= 17; i += 4)
+        if (ScarabGloveOverlap(inverse.Rotate(hand.menuHand[i] - center),
+            inverse.Rotate(hand.menuHand[i+1] - center), half)) return true;
+    return false;
+}
+
+static bool CampaignPropContact(const float* world, const ArmVector& mount, float scale, ULONGLONG now)
+{
+    const CampaignGripBounds& bounds = ActiveInventoryShape().bounds;
+    if (!bounds.Valid() || !TryAcquireSRWLockShared(&g_forearmLock)) return false;
+    const CampaignForearmWorld hand = g_forearmWorld;
+    ReleaseSRWLockShared(&g_forearmLock);
+    if (hand.tick != now || !(hand.menuHandScale > 0)) return false;
+    const ArmVector low = bounds.low;
+    const ArmVector high(bounds.high.x, bounds.high.y, low.z + .62f * (bounds.high.z - low.z));
+    return CampaignPropOverlapsHand(hand, ArmMatrixRotation(world).Inverse(),
+        ArmWorldPoint(world, (mount + (high + low) * .5f) * scale), (high - low) * (.5f * scale));
+}
+
+static void PublishWeaponMenuMounts(const float* base, float scale, ULONGLONG now, const ArmVector* heldPalm,
+    void* actor, DWORD actorId, CampaignDockedFrame& docked, ScarabMagazineFrame& mask)
+{
+    if (!g_rifleData || !g_rifleSlot.item) return;
+    const DWORD scarabAmmo = g_rifleSlot.item == g_scarabReloadItem &&
+        (g_riflePose.handFlags & g_rifleScarabReload) ? g_scarabReloadAmmo : 0;
+    const bool nova = (scarabAmmo & g_manualReloadNova) != 0;
+    const bool menuOpen = WeaponSetupIsOpen();
+    if (!menuOpen && !scarabAmmo) return;
     static ULONGLONG nextSample;
     static DWORD lastItem;
     static ArmVector model[5];
     static DWORD helpers;
-    if (lastItem != g_rifleSlot.id || now >= nextSample)
+    const bool manualOpen = !nova && (scarabAmmo & g_scarabBoltOpen) != 0;
+    const bool keepMount = manualOpen && lastItem == g_rifleSlot.id && (helpers & 16u);
+    if (lastItem != g_rifleSlot.id || (now >= nextSample && (!keepMount || menuOpen)))
     {
         const ArmVector grip = g_rifleSlot.grip->right.point;
         const ArmVector muzzle(g_rifleSlot.muzzle[0], g_rifleSlot.muzzle[1], g_rifleSlot.muzzle[2]);
@@ -1498,6 +1811,7 @@ static void PublishWeaponMenuMounts(const float* base, float scale, ULONGLONG no
         model[2] = g_rifleSlot.grip->support == WeaponSupportForegrip ? g_rifleSlot.grip->left.point :
             ArmVector(0, grip.y + (model[1].y - grip.y) * 0.58f, model[1].z - 0.04f);
         model[3] = grip + ArmVector(0.015f, 0.022f, 0.078f);
+        const ArmVector cachedMount = model[4];
         const bool pistol = g_rifleSlot.grip->support == WeaponSupportPistol;
         const float magForward = pistol ? 0.012f : max(0.05f, min(0.16f, (model[1].y - grip.y) * 0.22f));
         model[4] = grip + ArmVector(0, magForward, pistol ? -0.055f : -0.035f);
@@ -1518,14 +1832,21 @@ static void PublishWeaponMenuMounts(const float* base, float scale, ULONGLONG no
             }
         }
         float clip[3] = {};
-        read(g_rifleSlot.item, clip, 0, "magazine", false, false);
-        const ArmVector magazine(clip[0], clip[1], clip[2]);
-        if (magazine.Dot(magazine) >= 0.0004f && magazine.Dot(magazine) <= 1.6f)
+        const bool embedded = scarabAmmo && kInventoryProfiles[g_inventoryIndex].embedded;
+        if (!nova && !embedded) read(g_rifleSlot.item, clip, 0, "magazine", false, false);
+        const ArmVector magazine = nova ? g_campaignNovaMagazineSocket :
+            (embedded ? ActiveInventoryShape().skinCenter : ArmVector(clip[0], clip[1], clip[2]));
+        if (keepMount)
+        {
+            model[4] = cachedMount;
+            helpers |= 16u;
+        }
+        else if (magazine.Dot(magazine) >= 0.0004f && magazine.Dot(magazine) <= 1.6f)
         {
             model[4] = magazine;
             helpers |= 16u;
         }
-        if (lastItem != g_rifleSlot.id)
+        if (menuOpen && lastItem != g_rifleSlot.id)
         {
             char line[200];
             const ArmVector sight = model[0] - grip, barrel = model[1] - grip, lower = model[2] - grip;
@@ -1538,7 +1859,23 @@ static void PublishWeaponMenuMounts(const float* base, float scale, ULONGLONG no
     }
 
     const float* world = g_rifleSlot.world;
+    const bool attached = scarabAmmo && !nova && !(scarabAmmo & g_scarabMagazineOut) && (helpers & 16u);
+    if (attached && manualOpen && !kInventoryProfiles[g_inventoryIndex].embedded &&
+        docked.Draw(actor, actorId, g_rifleSlot.item, world, model[4], scale))
+        mask.Hide(g_rifleSlot.id, g_rifleSlot.entity);
+    DWORD visualGesture = attached && !heldPalm && !menuOpen && !g_riflePose.supportingItem &&
+        CampaignPropContact(world, model[4], scale, now) ? 1u : 0u;
+    if (scarabAmmo && !nova && !menuOpen && g_gloveRail.tick == now && g_gloveRail.owner == g_rifleSlot.id)
+        visualGesture |= 2u | ((DWORD)(g_gloveRail.fraction * 1000.0f + 0.5f) << 2);
+    float bolt[3] = {};
     const float* aim = g_riflePose.matrix;
+    ArmJoint drawnSurface;
+    const bool hasBolt = PlaceManualReloadParts(base, world, scale, now, scarabAmmo, bolt, drawnSurface);
+    DWORD sliderContact = 256u;
+    if (hasBolt && !nova && !heldPalm && !menuOpen)
+        sliderContact = ScarabDrawnContact(drawnSurface, scale, now);
+    else
+        g_glovePinchSweep.tick = 0;
     const ArmVector palm = ArmWorldPoint(base, ArmVector(aim[3], aim[7], aim[11]));
     float offsets[5][3];
     for (int i = 0; i < 5; ++i)
@@ -1548,13 +1885,45 @@ static void PublishWeaponMenuMounts(const float* base, float scale, ULONGLONG no
         offsets[i][1] = delta.Dot(ArmVector(world[2], world[6], world[10]));
         offsets[i][2] = -delta.Dot(ArmVector(world[1], world[5], world[9]));
     }
+    // Sample both objects in the same draw, after wall contact and the arm solve.
+    // Pair the held visual with the same entity's current interaction shape.
+    const CampaignGripBounds& box = ActiveInventoryShape().bounds;
+    const bool pair = heldPalm && (scarabAmmo & g_scarabMagazineOut) && !nova &&
+        box.Valid() && (g_riflePose.inventoryPropMask & 4u);
+    ArmVector center, half;
+    ArmRotation rotation;
+    if (pair)
+    {
+        float prop[12];
+        CampaignHeldMagazineMatrix(base, *heldPalm, prop, false);
+        half = (box.high - box.low) * (0.5f * scale);
+        const ArmVector pivot = (box.high + box.low) * (0.5f * scale);
+        const ArmRotation inverse = ArmMatrixRotation(world).Inverse();
+        center = inverse.Rotate(ArmWorldPoint(prop, pivot) - ArmWorldPoint(world, model[4] * scale + pivot));
+        rotation = NormalizeArmRotation(inverse * ArmMatrixRotation(prop));
+    }
     const DWORD lock = WaitForSingleObject(g_rifleMutex, 0);
     if (lock == WAIT_OBJECT_0)
     {
+        g_rifleData->dockItem = pair ? g_rifleSlot.id : 0;
+        if (pair)
+        {
+            // Convert the solved CryEngine shape to the socket's OpenXR axes.
+            const float shape[10] = {half.x, half.z, half.y, center.x, center.z, -center.y,
+                rotation.axis.x, rotation.axis.z, -rotation.axis.y, rotation.w};
+            memcpy(g_rifleData->dockHalf, shape, 3 * sizeof(float));
+            memcpy(g_rifleData->dockCenter, shape + 3, 3 * sizeof(float));
+            memcpy(g_rifleData->dockRotation, shape + 6, 4 * sizeof(float));
+        }
         g_rifleData->menuMountTick = now;
         g_rifleData->menuMountItem = g_rifleSlot.id;
         g_rifleData->menuMountHelpers = helpers;
         memcpy(g_rifleData->menuMounts, offsets, sizeof(offsets));
+        g_rifleData->sliderContact = sliderContact;
+        g_rifleData->visualGesture = visualGesture;
+        g_rifleData->scarabBoltTick = hasBolt ? now : 0;
+        g_rifleData->scarabBoltItem = hasBolt ? g_rifleSlot.id : 0;
+        memcpy(g_rifleData->scarabBoltOffset, bolt, sizeof(bolt));
     }
     if (lock == WAIT_OBJECT_0 || lock == WAIT_ABANDONED) ReleaseMutex(g_rifleMutex);
 }
@@ -1639,7 +2008,7 @@ static void PollCampaignWeaponAudit(void* actor, ULONGLONG now)
     AppendTextFile("weapon-audit.log", line, sprintf(line, "Audit command sent=%d %s\n", sent, command));
 }
 
-static void* ReadWeaponHandSkeleton(void* entity, int slot)
+static void* ReadWeaponHandSkeleton(void* entity, int slot, const char* required="Bip01 L Finger31")
 {
     if (!entity || *(const void**)entity != g_rifleEntities + 0xC9680) return NULL;
     ULONG_PTR info[16] = {};
@@ -1651,7 +2020,7 @@ static void* ReadWeaponHandSkeleton(void* entity, int slot)
     void* skeleton = ((RifleGetObject)character[5])((void*)info[6]);
     if (!skeleton || *(const ULONG_PTR*)skeleton != animation + 0x187ED0) return NULL;
     const ULONG_PTR* table = *(const ULONG_PTR**)skeleton;
-    return ((ArmJointId)table[3])(skeleton, "Bip01 L Finger31") >= 0 ? skeleton : NULL;
+    return ((ArmJointId)table[3])(skeleton, required) >= 0 ? skeleton : NULL;
 }
 
 static void AuditStockLeftHand(void* actorEntity, void* item, ULONGLONG now)
@@ -1742,6 +2111,11 @@ static void* CampaignVehicleEntity(DWORD id)
     return entity && *(const void**)entity == g_rifleEntities + 0xC9680 ? entity : NULL;
 }
 
+static volatile LONG64 garageTick;
+static bool IsGarageTurret(){
+    const ULONGLONG now=GetTickCount64(),at=InterlockedCompareExchange64(&garageTick,0,0);
+    return at && now>=at && now-at<150;
+}
 static void ApplyCampaignChaseCamera(float* camera)
 {
     const ULONGLONG now = GetTickCount64();
@@ -1785,11 +2159,37 @@ static void ApplyCampaignChaseCamera(float* camera)
     AppendTextFile("quest_movement.txt", line, count);
 }
 
+static bool SequenceHead(void* entity, const float* root, float* eye) {if (!entity) return false;
+    ULONG_PTR slot[16] = {};
+    const ULONG_PTR* methods = *(const ULONG_PTR**)entity;
+    if (!((ArmSlotInfo)methods[0x240 / 8])(entity, 0, slot) || !slot[6]) return false;
+    void* character = (void*)slot[6];
+    const ULONG_PTR animation = (ULONG_PTR)GetModuleHandleA("CryAnimation.dll");
+    const ULONG_PTR* characterTable = *(const ULONG_PTR**)character;
+    if (!animation || (ULONG_PTR)characterTable != animation + 0x1871A0) return false;
+    void* skeleton = ((RifleGetObject)characterTable[5])(character);
+    if (!skeleton || *(const ULONG_PTR*)skeleton != animation + 0x187ED0) return false;
+    const ULONG_PTR* table = *(const ULONG_PTR**)skeleton;
+    const ArmJointId jointId = (ArmJointId)table[3];
+        int head=jointId(skeleton,"Bip01 Head");
+    if(head<0)head=jointId(skeleton,"head");
+    if(head<0)return false;
+    const ArmJoint* joint=((ArmGetJoint)table[7])(skeleton,head);
+    const float* world=((RifleSlotWorld)(g_rifleEntities+0x8190))(entity,0);
+    if(!joint||!world)return false;
+    ArmVector p=ArmWorldPoint(world,joint->point);
+    ArmVector delta=p-ArmVector(root[3],root[7],root[11]);
+    if(!(delta.Dot(delta)>.04f && delta.Dot(delta)<9.f))return false;
+    eye[0]=p.x;eye[1]=p.y;eye[2]=p.z+.055f;
+    return true;
+}
+#include "CarryFire.inl"
+static void UpdateCellSwitch(const float*,bool,ULONGLONG);
 static void UpdateRifleView(void* viewObject, const void* params)
 {
     g_rifleOriginalView(viewObject, params);
     ULONGLONG now = GetTickCount64();
-    const bool fresh = ReadRiflePose(now);
+    StageHandEyes();now=GetTickCount64();const bool fresh = ReadRiflePose(now);
     const bool inspecting = fresh && (g_riflePose.handFlags & 8) != 0;
     const unsigned int campaign = CampaignBridgeState();
     const bool stockIntro = (campaign & 4) != 0;
@@ -1797,14 +2197,48 @@ static void UpdateRifleView(void* viewObject, const void* params)
     const bool tracked = !stockIntro && fresh && !(g_riflePose.handFlags & g_rifleHandsOnly) && (!inspecting || WeaponSetupIsOpen());
     void* actor = (unsigned char*)viewObject - 0x20;
     if (actor != RifleClientActor()) return;
+    EndCampaignVisualPose();
+    ScarabMagazineFrame magazine;
+    CampaignCostumeFrame costume; CarryFireFrame carryFire;
+    CampaignDockedFrame docked;
+    CampaignBeltPropFrame beltProps; OffhandFrame offhand;
     void* actorEntity = *(void**)((unsigned char*)actor + 0x18);
     const bool sequencePose = CampaignKeepsTrackedSequencePose();
     const bool modulesPose = CampaignSuitModulesMenuActive(now);
+    if (CampaignWeaponAuditEnabled())
+    {
+        static unsigned int last = (unsigned int)-1;
+        const unsigned int state = (g_rifleData ? 1u : 0u) | (fresh ? 2u : 0u) | (tracked ? 4u : 0u) |
+            (sequencePose ? 8u : 0u) | (CampaignPresentationIsFlat() ? 16u : 0u);
+        if (last != state)
+        {
+            last = state;
+            char line[180];
+            AppendTextFile("weapon-audit.log", line, sprintf(line,
+                "Rifle input state=0x%02X now=%I64u pose=%I64u flags=0x%08X\n",
+                state, now, g_riflePose.tick, g_riflePose.handFlags));
+        }
+    }
     const float* actorWorld = actorEntity && *(const void**)actorEntity == g_rifleEntities + 0xC9680
         ? ((RifleEntityWorld)(g_rifleEntities + 0x7970))(actorEntity) : NULL;
     float base[12];
     MakeRifleBase((const float*)params, base);
-    UpdateCampaignSequencePlayerView(actorEntity, actorWorld, base, sequencePose);
+    const float* qView=(const float*)params;
+    InterlockedExchange(&swimElevation,(LONG)(20000.f*(qView[4]*qView[5]+qView[6]*qView[3])));
+        g_gouldBell.Update(base,actorWorld && fresh && tracked && !sequencePose && !modulesPose &&
+        !CampaignPresentationIsFlat() && !CampaignScriptedCamera(),now);
+    UpdateCellSwitch(base,actorWorld && fresh && tracked && !sequencePose && !modulesPose &&
+        !CampaignPresentationIsFlat() && !CampaignScriptedCamera(),now);
+    static ULONGLONG nextWater;
+    static void* waterActor;
+    if(actorWorld && (actorEntity!=waterActor || now>=nextWater)){
+        waterActor=actorEntity;nextWater=now+150;
+        RunConsoleCommand("#if not C2VRSampleWater then Script.ReloadScript('Scripts/Crysis2VR/Swim.lua') end if C2VRSampleWater then C2VRSampleWater() end");
+    }
+    const bool anchor=sequencePose || (stockIntro && CampaignScriptedCamera());
+    float eye[3];
+    bool valid=anchor && actorWorld && !suitCall && SequenceHead(actorEntity,actorWorld,eye);
+    UpdateCampaignSequencePlayerView(actorEntity, actorWorld, base, anchor,valid?eye:NULL);
     if (g_rifleData)
         InterlockedExchange(&g_rifleData->sequenceState, (LONG)(((DWORD)now << 1) | (sequencePose ? 1u : 0u)));
     if (sequencePose)
@@ -1832,16 +2266,29 @@ static void UpdateRifleView(void* viewObject, const void* params)
     }
     PollCampaignWeaponAudit(actor, now);
     CampaignVehicleSeat seat = ReadCampaignVehicleSeat(actor);
-    void* item = seat == CampaignOnFoot ? ((RifleGetItem)(g_rifleGame + 0x225010))(NULL, actor) : NULL;
+    void* item = (seat == CampaignOnFoot || seat == CampaignGunner) ? ((RifleGetItem)(g_rifleGame + 0x225010))(NULL, actor) : NULL;
     if (!fresh) AuditStockLeftHand(actorEntity, item, now);
     if (item)
     {
         // These are the IsMounted and IsUsed slots from this build's ScriptBind_Item.
         const ULONG_PTR* table = *(const ULONG_PTR**)item;
         if (((bool (*)(void*))table[0x300 / 8])(item) && ((bool (*)(void*))table[0x1a8 / 8])(item))
-            seat = CampaignStationaryGun;
+        {
+            if(seat==CampaignOnFoot)seat = CampaignStationaryGun;
+        } else if(seat==CampaignGunner)item=NULL;
     }
     UpdateCampaignVehicleEntry(actor, actorWorld, seat, now);
+    bool garageSeat=seat==CampaignGunner;
+    if(seat==CampaignGunner && g_lastCampaignVehicle){
+        void* gun=CampaignVehicleEntity(g_lastCampaignVehicle);
+         // Gunner only. Drivers and standalone emplacements retain their routes.
+        static DWORD lastGun;
+        if(gun && lastGun!=g_lastCampaignVehicle){
+            lastGun=g_lastCampaignVehicle;
+            char msg[160];AppendTextFile("quest_movement.txt",msg,sprintf(msg,"Gunner vehicle=%u class=%.40s tick=%I64u\n",lastGun,CampaignEntityClass(gun),now));
+        }
+    }
+    InterlockedExchange64(&garageTick,garageSeat?now:0);
     const LONG64 seatSample = ((LONG64)now << 3) | seat;
     const LONG64 previousSeat = InterlockedExchange64(&g_campaignSeatSample, seatSample);
     if (g_rifleData) InterlockedExchange64(&g_rifleData->vehicleSeatSample, seatSample);
@@ -1861,7 +2308,7 @@ static void UpdateRifleView(void* viewObject, const void* params)
         RestoreCampaignArms(actorEntity);
         PublishCampaignVisor(false, now);
         if (seat == CampaignStationaryGun) PublishCampaignEquipment(actor, item, 0, now);
-        const bool showMounted = fresh && seat == CampaignStationaryGun;
+        const bool showMounted = seat == CampaignStationaryGun || (seat == CampaignGunner && item);
         DrawMountedGunInWorld(actorEntity, showMounted ? item : NULL);
         UseCampaignStockNear(showMounted, "StationaryGun");
         PublishWeaponSupport(0, 0, NULL);
@@ -1873,8 +2320,36 @@ static void UpdateRifleView(void* viewObject, const void* params)
         return;
     }
     DrawMountedGunInWorld(actorEntity, NULL);
+    // A release is valid only for the item this view just drew in the left hand.
+    // Consume an edge once even when several draws read the same bridge sample.
+    static DWORD leftOwner;
+    static ULONGLONG lastCarry;
+    const bool release = (g_riflePose.handFlags & g_releaseItem) != 0;
+    const bool sameOwner = tracked && !inspecting && !sequencePose && !modulesPose && !WeaponSetupIsOpen() &&
+        item && item == g_rifleSlot.item && g_rifleSlot.id && g_riflePose.supportingItem == g_rifleSlot.id &&
+        (g_riflePose.handFlags & 1) && *(const DWORD*)((const unsigned char*)item + 0x10) == g_rifleSlot.id;
+    if (release && sameOwner && leftOwner == g_rifleSlot.id && now >= lastCarry && now - lastCarry <= 135)
+    {
+        leftOwner = 0;
+        const bool sent = RunConsoleCommand("i_dropitem");
+        char line[120];
+        AppendTextFile("campaign_rifle.txt", line, sprintf(line, "VR item release tick=%I64u id=%u sent=%d\n",
+            now, g_rifleSlot.id, sent));
+        g_riflePose.supportingItem = 0;
+        PublishWeaponSupport(0, 0, NULL);
+        return;
+    }
+    if (release) g_riflePose.supportingItem = 0;
+    leftOwner = sameOwner && !release && (g_riflePose.handFlags & g_freeRightHand) ? g_rifleSlot.id : 0;
+    lastCarry = now;
     InspectCampaignOptics(item, now);
     const char* itemClass = CampaignItemClass(item);
+    AuditCampaignMagazineMesh(item, itemClass);
+    const bool swarmer = !_stricmp(itemClass,"Swarmer");
+    if(g_rifleData) InterlockedExchange(&g_rifleData->guidedTick,
+        swarmer && tracked && !inspecting && !sequencePose && !modulesPose && !suitCall &&
+        !CampaignScriptedCamera() && !CampaignPresentationIsFlat() ? (LONG)now : 0);
+    InterlockedExchange64(&s_swarmerSeen,swarmer && tracked && !sequencePose && !modulesPose ? now : 0);
     const bool carriedHmg = !_stricmp(itemClass, "HMG");
     const bool c4 = !_stricmp(itemClass, "C4");
     const bool visor = !_stricmp(itemClass, "Binoculars");
@@ -1900,7 +2375,30 @@ static void UpdateRifleView(void* viewObject, const void* params)
     if (!holdingProp) InterlockedExchange64(&g_campaignPropAttachment, 0);
     const bool independentHands = modulesPose || stealthGrab || grab.itemSelected;
     const DWORD grenades = FindCampaignGrenades(actor, itemClass, now);
-    PublishCampaignEquipment(actor, visor ? NULL : item, grenades, now);
+    PublishCampaignEquipment(actor, visor ? NULL : item, grenades, now,
+        tracked && !inspecting && !sequencePose && !modulesPose && !holdingProp && !combatTarget);
+    if (g_riflePose.inventoryPropMask & 4u)
+    {
+        DWORD owner;
+        memcpy(&owner, &g_riflePose.inventoryPropTransforms[0][7], sizeof(owner));
+        const DWORD current = item && item == g_scarabReloadItem ?
+            *(const DWORD*)((const unsigned char*)item + 0x10) : 0;
+        g_riflePose.inventoryPropMask = CampaignInventoryVisualMask(g_riflePose.inventoryPropMask, owner, current);
+        if (!(g_riflePose.inventoryPropMask & 4u)) g_riflePose.handFlags &= ~g_rifleHoldingMagazine;
+    }
+    MechanicalRail(fresh && item==g_scarabReloadItem ? item : NULL, item ? *(DWORD*)((BYTE*)item+0x10):0,
+        item && g_riflePose.scarabBoltGripItem==*(DWORD*)((BYTE*)item+0x10),g_riflePose.scarabBoltProgress);
+    const bool boltBlocksFire = fresh && item && item == g_scarabReloadItem &&
+        (g_riflePose.handFlags & g_rifleScarabReload) && ((g_scarabReloadAmmo & g_scarabBoltOpen) ||
+        (g_riflePose.scarabBoltGripItem && g_riflePose.scarabBoltGripItem == *(const DWORD*)((const unsigned char*)item + 0x10)));
+    InterlockedExchange64(&g_questScarabBoltBlocked, boltBlocksFire ? now : 0);
+    if (item && item == g_scarabReloadItem && (g_scarabReloadAmmo & g_scarabMagazineOut) &&
+        !(g_scarabReloadAmmo & g_manualReloadNova) && !kInventoryProfiles[g_inventoryIndex].embedded &&
+        (g_riflePose.handFlags & g_rifleScarabReload))
+    {
+        const unsigned char* itemData = (const unsigned char*)item;
+        magazine.Hide(*(const DWORD*)(itemData + 0x10), *(void* const*)(itemData + 0x18));
+    }
     const LONG64 previousVisor = InterlockedExchange64(&g_questVisorTick, visor ? (LONG64)now : 0);
     if (visor != (previousVisor != 0))
     {
@@ -1910,7 +2408,9 @@ static void UpdateRifleView(void* viewObject, const void* params)
     UpdateCampaignFiringHeading(actor, item, tracked && !c4 && !sequencePose ? actorWorld : NULL, base, now);
     PublishCampaignStance(actorWorld, (const float*)params, base, now, unarmed, grenades != 0);
     // Publish the unadjusted game heading before using the tracked pose's reference.
-    if (fresh && !sequencePose && g_riflePose.hasRoomTurnYaw == 1) ApplyRoomTurnBasis(base, g_riflePose.roomTurnYaw);
+    const bool freshInventory = g_riflePose.inventoryPropMask && g_riflePose.tick && g_riflePose.tick <= now &&
+        now - g_riflePose.tick <= 150;
+    if ((fresh || freshInventory) && !sequencePose && g_riflePose.hasRoomTurnYaw == 1) ApplyRoomTurnBasis(base, g_riflePose.roomTurnYaw);
     if (stockIntro)
     {
         ResetCampaignContacts();
@@ -1922,8 +2422,14 @@ static void UpdateRifleView(void* viewObject, const void* params)
     }
     if (fresh) UpdateCampaignHeadClearance(base, now);
     else ResetCampaignContacts();
+    if (!inspecting && !sequencePose && !modulesPose && !visor && (freshInventory || (fresh && ScarabDiscardVisible(now))))
+    {
+        const DWORD actorId = *(const DWORD*)((const unsigned char*)actor + 0x10);
+        beltProps.Draw(actorEntity, actorId, base, item == g_scarabReloadItem ? item : NULL, grenades);
+    }
     const bool beltGrenade = UpdateCampaignGrenade(actor, item, base, grenades, visor, fresh && !inspecting, now);
-    InterlockedExchange(&g_questBeltGrenadeActive, g_campaignGrenade.item != 0);
+    const bool offhandHeld=g_campaignGrenade.carrier && g_campaignGrenade.wasHeld;
+    InterlockedExchange(&g_questBeltGrenadeActive, g_campaignGrenade.item != 0 && !g_campaignGrenade.carrier);
     if (!independentHands && !fresh && !g_rifleSlot.item)
     {
         RestoreCampaignArms(actorEntity);
@@ -1945,7 +2451,7 @@ static void UpdateRifleView(void* viewObject, const void* params)
     void* entity = NULL;
     DWORD id = 0;
     const ULONG_PTR itemType = item ? *(const ULONG_PTR*)item - (ULONG_PTR)g_rifleGame : 0;
-    if (!unarmed && (c4 || carriedHmg || itemType == 0x80C628 || itemType == 0x81D918 || itemType == 0x81E438))
+    if (!unarmed && (c4 || swarmer || carriedHmg || itemType == 0x80C628 || itemType == 0x81D918 || itemType == 0x81E438))
     {
         const unsigned char* data = (const unsigned char*)item;
         entity = *(void* const*)(data + 0x18);
@@ -1959,10 +2465,27 @@ static void UpdateRifleView(void* viewObject, const void* params)
             grab.actor ? grab.entity : NULL;
         const bool gripNeck = independentHandPose && CampaignGrabNeck(grabbedActor, combatTarget, base, now, neck);
         if (!gripNeck && g_campaignHeldActorSlot.id) RestoreCampaignHeldActorSlot();
+        // The temporary hand rig and the character pose may arrive on separate frames.
+        // Retain only the snapshot while waiting. Never display art for an unknown target.
+        const bool waitingForPose = grab.itemSelected && (!grab.entity || (grab.actor && !gripNeck));
+        if ((waitingForPose || (unarmed && now - g_rightCostume.visibleAt <= 200)) &&
+            !g_rightCostume.heldId && !inspecting && !holdingProp && !stealthGrab && !beltGrenade &&
+            !modulesPose && !sequencePose && !WeaponSetupIsOpen() && fresh && now - g_rightCostume.visibleAt <= 1500)
+            costume.keep = true;
+        const bool showCostume = independentHandPose && combatTarget && !stealthGrab && !inspecting &&
+            !beltGrenade && !modulesPose && !sequencePose && !WeaponSetupIsOpen() &&
+            g_rightCostume.Prepare(actorEntity, *(const DWORD*)((const unsigned char*)actor + 0x10), combatTarget, now);
+        const ArmJoint capturedGlove = showCostume ? g_rightCostume.Glove(base) : ArmJoint();
         const bool armsApplied = (independentHandPose || ((unarmed || beltGrenade) && emptyHands)) &&
             ApplyCampaignArms(actorEntity, base, NULL, 1.0f, false, now,
                 beltGrenade || holdingProp ? &leftPalm : NULL, gripNeck ? &neck : NULL,
-                gripNeck && combatTarget != 0);
+                gripNeck && combatTarget != 0, false, showCostume ? &capturedGlove : NULL);
+        if (showCostume && armsApplied) costume.keep = g_rightCostume.Display(now);
+        if(!costume.keep && g_rightCostume.heldId && (combatTarget==g_rightCostume.heldId || !combatTarget) &&
+           grab.itemSelected && now-g_rightCostume.drawTick<300 && !stealthGrab) costume.keep=true;
+        if(showCostume && armsApplied && costume.keep && (g_riflePose.gripLevels>>16)>27000 && !visor && !suitCall && UpgradeGameFocused() &&
+            !CampaignPresentationIsFlat() && !(g_riflePose.handFlags & g_freeRightHand))
+            carryFire.Poll(combatTarget, now);
         if (armsApplied && holdingProp) DrawCampaignPropAtPalm(grab, item, base, leftPalm, now);
         else InterlockedExchange64(&g_campaignPropAttachment, 0);
         static void* previousNeckTarget;
@@ -2018,8 +2541,8 @@ static void UpdateRifleView(void* viewObject, const void* params)
     }
 
     const ULONG_PTR* itemTable = *(const ULONG_PTR**)item;
-    const unsigned char* stats = c4 ? NULL : (const unsigned char*)((RifleGetObject)itemTable[0x410 / 8])(item);
-    if ((!c4 && (!stats || !(stats[0x20] & 1))) || !(flags & 1))
+    const unsigned char* stats = (c4 || swarmer) ? NULL : (const unsigned char*)((RifleGetObject)itemTable[0x410 / 8])(item);
+    if ((!c4 && !swarmer && (!stats || !(stats[0x20] & 1))) || !(flags & 1))
     {
         if (ownTransform) setWorld(entity, g_rifleSlot.stock, 0);
         if (sameSlot && flags == g_rifleSlot.appliedFlags && flags != g_rifleSlot.stockFlags)
@@ -2039,7 +2562,7 @@ static void UpdateRifleView(void* viewObject, const void* params)
         g_weaponContact.Reset();
         float* muzzle = g_rifleSlot.muzzle;
         memset(muzzle, 0, sizeof(g_rifleSlot.muzzle));
-        if (!c4) ((RifleHelperPos)(g_rifleGame + 0x2415A0))(item, muzzle, 0, "weapon_term", false, false);
+        if (!c4 && !swarmer) ((RifleHelperPos)(g_rifleGame + 0x2415A0))(item, muzzle, 0, "weapon_term", false, false);
         g_rifleSlot.grip = &CampaignWeaponGrip(itemClass);
         g_rifleSlot.supportCurl = CampaignWeaponFingerCurl(itemClass);
         g_rifleSlot.magnifier = 0;
@@ -2052,9 +2575,34 @@ static void UpdateRifleView(void* viewObject, const void* params)
             itemClass, id, right.x, right.y, right.z, left.x, left.y, left.z, g_rifleSlot.grip->support);
         AppendTextFile("campaign_rifle.txt", line, count);
     }
+    if(swarmer && !inspecting){
+        // Handle bar vertices lie 60-70 mm along negative local X from the moving hinge.
+        static WeaponGrip live;
+        live=CampaignWeaponGrip("Swarmer");
+        void* sk=ReadWeaponHandSkeleton(entity,0,"handle_left");
+        if(sk){
+            const ULONG_PTR* methods=*(const ULONG_PTR**)sk;
+            const int bone=((ArmJointId)methods[3])(sk,"handle_left");
+            const ArmJoint* handle=bone>=0 ? ((ArmGetJoint)methods[7])(sk,bone) : NULL;
+            if(handle){
+                ArmVector palm=handle->point+handle->rotation.Rotate(ArmVector(-.063f,0,0));
+                if((palm-live.left.point).Length()<.18f)live.left.point=palm;
+            }
+        }
+        g_rifleSlot.grip=&live;
+        if(CampaignWeaponAuditEnabled()){
+            static ULONGLONG next;
+            if(now>=next){
+                next=now+350;
+                char line[150]; const ArmVector& p=live.left.point;
+                AppendTextFile("campaign_rifle.txt",line,sprintf(line,"Swarmer handle tick=%I64u skeleton=%d center=(%.4f,%.4f,%.4f) held=%d\n",now,sk!=NULL,p.x,p.y,p.z,g_riflePose.supportingItem==id));
+            }
+        }
+    }
     PublishWeaponSupport(now, id, inspecting ? NULL : g_rifleSlot.grip);
     g_rifleSlot.item = item;
     g_rifleSlot.visualOnly = c4;
+    g_rifleSlot.swarmAim = swarmer;
     g_rifleSlot.entity = entity;
     g_rifleSlot.id = id;
     if (!ownTransform) memcpy(g_rifleSlot.stock, current, sizeof(g_rifleSlot.stock));
@@ -2103,7 +2651,10 @@ static void UpdateRifleView(void* viewObject, const void* params)
     setWorld(entity, g_rifleSlot.applied, 0);
     g_rifleSlot.viewTick = now;
     PublishCampaignScopePlacement(base, modelScale, now);
-    if (!ApplyCampaignArms(actorEntity, base, world, modelScale, inspecting, now))
+    const bool heldMagazine = (g_riflePose.handFlags & g_rifleHoldingMagazine) && beltProps.HasHeldMagazine(actorEntity);
+    ArmVector leftPalm;
+    if (!ApplyCampaignArms(actorEntity, base, world, modelScale, inspecting, now, (heldMagazine || offhandHeld) ? &leftPalm : NULL,
+        NULL, false, heldMagazine))
     {
         RestoreCampaignArms(actorEntity);
         setWorld(entity, g_rifleSlot.stock, 0);
@@ -2115,8 +2666,21 @@ static void UpdateRifleView(void* viewObject, const void* params)
         g_rifleSlot.item = NULL;
         return;
     }
-    if (emptyHands && !c4 && !carriedHmg) RestoreCampaignHeldVisibility(entity, id, now);
-    PublishWeaponMenuMounts(base, modelScale, now);
+    if (tracked && !inspecting && !sequencePose && !modulesPose && !c4 && !swarmer && !carriedHmg && !visor && !release &&
+        !WeaponSetupIsOpen() && g_campaignDrawPose.fingers.armed)
+    {
+        g_rightCostume.Remember(actorEntity, *(const DWORD*)((const unsigned char*)actor + 0x10),
+            itemClass, base, world, modelScale, now);
+        g_carryFire.Remember(id,item);
+        costume.keep = true;
+    }
+    if(offhandHeld) offhand.Draw(actorEntity,base,leftPalm,now);
+    if (heldMagazine) beltProps.AlignHeldMagazine(actorEntity, base, leftPalm);
+    if (emptyHands && !c4 && !swarmer && !carriedHmg) RestoreCampaignHeldVisibility(entity, id, now);
+    PublishWeaponMenuMounts(base, modelScale, now, (heldMagazine || offhandHeld) ? &leftPalm : NULL, actorEntity,
+        *(const DWORD*)((const unsigned char*)actor + 0x10), docked, magazine);
+    if(tracked && !inspecting && !sequencePose && !modulesPose && !suitCall && !CampaignScriptedCamera() && !CampaignPresentationIsFlat())
+        InterlockedExchange64(&s_uprightTick,now);
     UseCampaignStockNear(false);
     const ULONGLONG stamp = ((ULONGLONG)(DWORD)now << 32) | id;
     InterlockedExchange64(&g_rifleActiveAttachment, (LONG64)stamp);
@@ -2251,8 +2815,8 @@ static bool IsLocalBeltThrow(void* fireMode)
 static bool HasFreshRifleAim(void* fireMode)
 {
     const ULONGLONG now = GetTickCount64();
-    return !(g_riflePose.handFlags & (8 | g_rifleHandsOnly)) && g_rifleSlot.item && !g_rifleSlot.visualOnly &&
-        *(void**)((unsigned char*)fireMode + 8) == g_rifleSlot.item &&
+    return !(g_riflePose.handFlags & (8 | g_rifleHandsOnly)) && CampaignAimSlot(fireMode).item && !CampaignAimSlot(fireMode).visualOnly &&
+        *(void**)((unsigned char*)fireMode + 8) == CampaignAimSlot(fireMode).item &&
         g_riflePose.tick && g_riflePose.tick <= now && now - g_riflePose.tick <= 150;
 }
 
@@ -2265,15 +2829,15 @@ static bool CampaignTrackedMuzzle(void* fireMode, ArmVector& point)
     // Use the model-space helper. The stock world query can still use the
     // first-person camera because the old viewmodel is detached.
     float muzzle[3] = {};
-    ((RifleHelperPos)(g_rifleGame + 0x2415A0))(g_rifleSlot.item, muzzle, 0, helper, false, false);
+    ((RifleHelperPos)(g_rifleGame + 0x2415A0))(CampaignAimSlot(fireMode).item, muzzle, 0, helper, false, false);
     ArmVector local(muzzle[0], muzzle[1], muzzle[2]);
     if (!(local.Dot(local) > 0.0025f && local.Dot(local) <= 1.44f))
     {
-        const float* fallback = g_rifleSlot.muzzle;
+        const float* fallback = CampaignAimSlot(fireMode).muzzle;
         local = ArmVector(fallback[0], fallback[1], fallback[2]);
     }
     if (!(local.Dot(local) > 0.0025f && local.Dot(local) <= 1.44f)) return false;
-    point = ArmWorldPoint(g_rifleSlot.world, local * g_rifleModelScale);
+    point = ArmWorldPoint(CampaignAimSlot(fireMode).world, local * g_rifleModelScale);
     return true;
 }
 
@@ -2297,10 +2861,10 @@ static float* UseTrackedProbableHit(void* fireMode, float* target, float range, 
     ArmVector origin;
     if (!(range > 0 && range <= 3000) || !CampaignTrackedMuzzle(fireMode, origin))
         return g_rifleOriginalProbableHit(fireMode, target, range, hit, detail);
-    const float* world = g_rifleSlot.world;
+    const float* world = CampaignAimSlot(fireMode).world;
     const ArmVector direction(world[1], world[5], world[9]);
     void* actor = RifleClientActor();
-    void* skip[2] = {}, *entities[2] = {actor ? *(void**)((unsigned char*)actor + 0x18) : NULL, g_rifleSlot.entity};
+    void* skip[2] = {}, *entities[2] = {actor ? *(void**)((unsigned char*)actor + 0x18) : NULL, CampaignAimSlot(fireMode).entity};
     int skipCount = 0;
     for (int i = 0; i < 2; ++i)
     {
@@ -2325,6 +2889,14 @@ static float* UseTrackedProbableHit(void* fireMode, float* target, float range, 
     if (hit) *hit = found;
     if (detail && found) memcpy(detail, storage, sizeof(storage));
     const ArmVector point = origin + direction*(found ? distance : range);
+    if(CampaignAimSlot(fireMode).swarmAim && CampaignWeaponAuditEnabled()){
+        static ULONGLONG nextRay;
+        ULONGLONG t=GetTickCount64();
+        if(t>=nextRay){
+            char trace[180];AppendTextFile("campaign_rifle.txt",trace,sprintf(trace,"Swarm prediction tick=%I64u hit=%d range=%.2f point=%.3f,%.3f,%.3f\n",t,found,range,point.x,point.y,point.z));
+            nextRay=t+100;
+        }
+    }
     memcpy(target, &point, 3*sizeof(float));
     return target;
 }
@@ -2334,7 +2906,7 @@ static bool UseTrackedMuzzleFlash(void* fireMode, float* pose)
     ArmVector muzzle;
     if (!CampaignTrackedMuzzle(fireMode, muzzle))
         return ((bool (*)(void*, float*))(g_rifleGame + 0x2A1380))(fireMode, pose);
-    const ArmRotation aim = ArmMatrixRotation(g_rifleSlot.world);
+    const ArmRotation aim = ArmMatrixRotation(CampaignAimSlot(fireMode).world);
     memcpy(pose, &aim, sizeof(aim));
     memcpy(pose + 4, &muzzle, 3*sizeof(float));
     pose[7] = 1.0f;
@@ -2374,7 +2946,7 @@ static float* UseTrackedTracerOrigin(void* fireMode, float* position, const floa
     {
         char line[176];
         const int count = sprintf(line, "Tracked tracer tick=%I64u id=%u origin=(%.4f,%.4f,%.4f)\n",
-            GetTickCount64(), g_rifleSlot.id, position[0], position[1], position[2]);
+            GetTickCount64(), CampaignAimSlot(fireMode).id, position[0], position[1], position[2]);
         AppendTextFile("campaign_rifle.txt", line, count);
     }
     return position;
@@ -2391,6 +2963,7 @@ static float* UseTrackedFiringDirection(void* fireMode, float* output, const flo
     const bool launch = beltThrow &&
         ((caller == 0x2A9E90 && !memcmp(g_rifleGame + 0x2A9E78, launchOriginA, sizeof(launchOriginA))) ||
          (caller == 0x2AA02A && !memcmp(g_rifleGame + 0x2AA009, launchOriginB, sizeof(launchOriginB))));
+    if (launch && motionEnabled && caller==0x2A9E90 && fireMode==g_campaignGrenade.motionMode) g_campaignGrenade.motionMatched=true;
     if (launch) memcpy(const_cast<float*>(position), &g_campaignGrenade.origin, 3 * sizeof(float));
     g_rifleOriginalFireDir(fireMode, output, target, position);
     if (beltThrow)
@@ -2407,15 +2980,18 @@ static float* UseTrackedFiringDirection(void* fireMode, float* output, const flo
     }
     if (*(void**)fireMode == g_rifleGame + 0x813958) return output;
     if (!HasFreshRifleAim(fireMode)) return output;
-    const float* world = g_rifleSlot.world;
+    const float* world = CampaignAimSlot(fireMode).world;
     for (int row = 0; row < 3; ++row) output[row] = world[row*4 + 1];
     if (caller == 0x2A6363 || caller == 0x29D265)
     {
         g_lastCampaignShot = GetTickCount64();
-        g_campaignShotWeapon = g_rifleSlot.item;
+        g_campaignShotWeapon = CampaignAimSlot(fireMode).item;
+        if(CampaignAimSlot(fireMode).swarmAim && target && CampaignWeaponAuditEnabled()){
+            char trace[160];AppendTextFile("campaign_rifle.txt",trace,sprintf(trace,"Swarm destination tick=%I64u point=%.3f,%.3f,%.3f\n",g_lastCampaignShot,target[0],target[1],target[2]));
+        }
         char line[280];
         const int count = sprintf(line, "Campaign shot tick=%I64u id=%u origin=(%.4f,%.4f,%.4f) aim=(%.4f,%.4f,%.4f)\n",
-            g_lastCampaignShot, g_rifleSlot.id, position[0], position[1], position[2], output[0], output[1], output[2]);
+            g_lastCampaignShot, CampaignAimSlot(fireMode).id, position[0], position[1], position[2], output[0], output[1], output[2]);
         AppendTextFile("campaign_rifle.txt", line, count);
     }
     return output;
@@ -2438,6 +3014,106 @@ static void* FindCampaignNamedEntity(const char* name)
         !SafePeek((const void*)(table + 0x58), &find) || !find) return NULL;
     void* entity = ((void* (*)(void*, const char*))find)((void*)system, name);
     return entity && *(const void**)entity == g_rifleEntities + 0xC9680 ? entity : NULL;
+}
+
+// The desk hides the switch from the stock reticle. Check the tracked view at
+// the desk only. Never raycast through an intervening wall or another floor.
+// Use live transforms, including switches parented to moving elevators.
+static void UpdateCellSwitch(const float* base, bool active, ULONGLONG now)
+{
+    static ULONGLONG nextProbe, cooldown;
+    static bool wasDown;
+    static int focus=-1;
+    const bool down = g_lastMovementPacket.tick && now>=g_lastMovementPacket.tick &&
+        now-g_lastMovementPacket.tick<160 && (g_lastMovementPacket.buttons & 0x800000u);
+    const bool press=down && !wasDown;
+    wasDown=down;
+    const int touch=g_panelContact.pending && now>=g_panelContact.sample && now-g_panelContact.sample<100 ? g_panelContact.pending:0;
+    g_panelContact.pending=0;
+    if(!active || !g_rifleEntities || now<cooldown){
+        focus=-1;g_panelContact.nearby=false;return;
+    }
+    if(!touch && !press && now<nextProbe)return;
+    nextProbe=now+165;
+    CampaignCameraSample sample={};
+    AcquireSRWLockShared(&g_campaignCameraLock);
+    if(g_nextCampaignCamera)sample=g_campaignCameraSamples[(g_nextCampaignCamera-1)%16];
+    ReleaseSRWLockShared(&g_campaignCameraLock);
+    g_panelContact.nearby=false;
+    if(!InterfaceSignalFresh(sample.tick,now,160) || sample.vehicle || sample.scripted || sample.scope || !UpgradeGameFocused()){focus=-1;return;}
+    const float* view=sample.tracked;
+    const ArmVector eye(view[3],view[7],view[11]), gaze(view[1],view[5],view[9]);
+    const RifleEntityWorld world=(RifleEntityWorld)(g_rifleEntities+0x7970);
+    static const char* names[]={"AB4_Elevator_switch_main",
+        "Decon_Laptop_Switch_1",
+        "Decon_Chamber_Switch_1",
+        "Doughnut_Switch",
+        "AB1_switch_keypad_right",
+        "AB1_switch_keypad_left",
+        "AB4_switch_keypad",
+        "Switch_Found_Transmitter",
+        "MissionObjective_ExplosiveA_switch",
+        "MissionObjective_ExplosiveB_switch",
+        "MissionObjective_ExplosiveC_switch",
+        "AB2_FireAlarm1",
+        "AB2_FireAlarm2",
+        "AB2_FireAlarm3",
+        "elevator_UP_Switch3",
+        "elevator_UP_Switch1",
+        "elevator_UP_Switch2",
+        "AB2_Objective_gateswitch",
+        "AB2_Objective_Indoor_switch",
+        "Alarmpole_switch1",
+        "Alarmpole_switch2",
+        "Alarmpole_switch3",
+        "Alarmpole_switch4",
+        "switches.intfrn_gen_switches_security_lock_off1",
+        "switches.elevator_switch1",
+        "AB0_Elect.SwitchA",
+        "AB0_Gate.SwitchA",
+        "AB0_Elect.SwitchB",
+        "AB0_Gate.SwitchB",
+        "AB1_Transition.Switch",
+        "PowerSwitch",
+        "ElevatorSwitch",
+        "ElevatorSwitch1",
+        "ElevatorSwitch_CallDown",
+        "ElevatorSwitch_CallUp",
+        "ElevatorSwitch_CallDown_Elev_2",
+        "ElevatorSwitch_CallUp_Elev_2",
+        "AB2_Elect.SwitchA",
+        "AB4_Elevator_switch_egg",
+        "AB4_Elevator_switch6",
+        "switches.mil_mon_equip_2",
+        "switches.mil_mon_equip_1"};
+    int pick=-1;
+    float best=-1;
+    ArmVector where;
+    for(int i=0;i<(int)(sizeof(names)/sizeof(names[0]));++i){
+        void* entity=FindCampaignNamedEntity(names[i]);
+        if(!entity)continue;
+        const float* m=world(entity);
+        if(!m)continue;
+        ArmVector center(m[3],m[7],m[11]), offset=center-eye;
+        float d=offset.Length();
+        const bool lift=!strncmp(names[i],"ElevatorSwitch",14);
+        if(!(d>.12f && d<(lift?1.65f:1.56f)))continue;
+        float alignment=gaze.Dot(offset)/d;
+        float score=alignment-.045f*d;
+        if(alignment<(lift?.76f:.87f) || score<=best)continue;
+        float hit=CampaignEnvironmentHit(eye,offset);
+        if(hit>=0 && hit<d-(i==0?.40f:(lift?.23f:.13f)))continue;
+        best=score;pick=i;where=center;
+    }
+    if(pick<0){focus=-1;return;}
+    bool same=focus==pick && (where-g_panelContact.center).Length()<.10f;
+    if(!same)g_panelContact.hand[0].armed=g_panelContact.hand[1].armed=false;
+    focus=pick;g_panelContact.nearby=true;g_panelContact.center=where;
+    bool push=same && (press || touch);
+    char command[512];
+    sprintf(command,"#if not C2VRPanel then Script.ReloadScript('Scripts/Crysis2VR/CellSwitch.lua') end if C2VRPanel then C2VRPanel('%s',%s,%d) end",names[pick],push?"true":"false",touch==1?1:2);
+    RunConsoleCommand(command);
+    if(push){cooldown=now+650;g_panelContact.nearby=false;}
 }
 
 static bool CampaignKeypadInFocus(const ArmVector& eye, const ArmVector& facing, const ArmVector& panel)
@@ -2544,6 +3220,7 @@ static void AimCampaignPadlockMelee(void* mode, const float* origin, const float
     original(mode, origin, direction, stockFlag);
 }
 
+#include "Motion.inl"
 static void StartCampaignMeleeAim()
 {
     unsigned char* call = g_rifleGame + 0x29398E;
@@ -2614,6 +3291,10 @@ static void StopRifleFiring()
 
 static void StopCampaignRifle()
 {
+    EndCampaignVisualPose();
+    RestoreScarabMagazine();
+    g_rightCostume.Clear();
+    OffhandFrame::Clear();ClearCampaignBeltProps();
     StopCampaignLaserSight();
     if (g_handActionTraceSlot)
     {
@@ -2626,7 +3307,7 @@ static void StopCampaignRifle()
     if (g_rifleAttachmentSlot)
         SetCameraProbeSlot(g_rifleAttachmentSlot, (PVOID)KeepTrackedAttachmentInWorld, (PVOID)g_rifleOriginalAttachment);
     g_rifleAttachmentSlot = NULL;
-    if (g_campaignMeleeRelay && WriteBytes(g_rifleGame + 0x29398E, g_campaignMeleeCall, sizeof(g_campaignMeleeCall)))
+    if(g_rifleGame) MotionSites(false); if (g_campaignMeleeRelay && WriteBytes(g_rifleGame + 0x29398E, g_campaignMeleeCall, sizeof(g_campaignMeleeCall)))
     {
         VirtualFree(g_campaignMeleeRelay, 0, MEM_RELEASE);
         g_campaignMeleeRelay = NULL;
@@ -2662,7 +3343,7 @@ static void StartCampaignRifle()
 
     g_rifleOriginalView = (RiflePlayerView)viewAddress;
     g_rifleOriginalAttachment = (RifleAttachmentUpdate)attachmentAddress;
-    g_rifleMutex = CreateMutexA(NULL, FALSE, "Local\\Crysis2-ArmsVehicle-RifleLock-v9");
+    g_rifleMutex = CreateMutexA(NULL, FALSE, "Local\\Crysis2-ArmsVehicle-RifleLock-Scene21");
     if (!g_rifleMutex) return;
     if (SetCameraProbeSlot(attachment, (PVOID)attachmentAddress, (PVOID)KeepTrackedAttachmentInWorld))
         g_rifleAttachmentSlot = attachment;
@@ -2671,7 +3352,7 @@ static void StartCampaignRifle()
         g_riflePlayerViewSlot = view;
         StartRifleFiring();
         StartCampaignLaserSight();
-        if (CampaignPresentationEnabled()) StartCampaignMeleeAim();
+        if (CampaignPresentationEnabled()) {StartCampaignMeleeAim(); MotionSites(true);}
         if (strstr(GetCommandLineA(), "-vr-hand-action-trace"))
         {
             PVOID volatile* actionSlot = (PVOID volatile*)(g_rifleGame + 0x7C5A90);
@@ -2683,3 +3364,5 @@ static void StartCampaignRifle()
     }
     else StopCampaignRifle();
 }
+
+

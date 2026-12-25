@@ -189,6 +189,7 @@ static void RememberPauseControl(const char* method, const PauseFlashValue* args
     }
 }
 static int g_detailScreen;
+static bool g_detailSplash;
 
 static void WriteDetailEvent(const char* label, const PauseFlashValue* args, unsigned int count,
     const char* file = "pause_details.txt")
@@ -251,6 +252,7 @@ static bool CaptureDetailFlash(void* movie, const char* name, const PauseFlashVa
         g_detailKeyCapture = false;
         g_detailSaves = g_detailStats = false;
         g_detailApplyNoCommand = false;
+        g_detailSplash = false;
         g_detailChangeDifficulty = false;
         g_detailDifficultyLevel = 0;
         g_detailDirty = true;
@@ -258,6 +260,14 @@ static bool CaptureDetailFlash(void* movie, const char* name, const PauseFlashVa
     }
     else if (movie == g_detailMovie)
     {
+        if (!strcmp(name, "addSubScreen"))
+        {
+            const char* path = PauseString(args, count, 0);
+            const char* filename = path;
+            for (const char* cursor = path; *cursor; ++cursor)
+                if (*cursor == '/' || *cursor == '\\') filename = cursor + 1;
+            g_detailSplash = !_stricmp(filename, "SplashScreen.gfx");
+        }
         if (!strcmp(name, "addScreen"))
         {
             g_detailKeyboard = !strcmp(PauseString(args, count, 4), "@menu_header_keybindings");
@@ -859,6 +869,7 @@ static void StopPauseDetail()
         SetCameraProbeSlot(g_detailSlot, (PVOID)CaptureDetailFlash, (PVOID)g_detailInvoke);
     g_detailSlot = NULL;
     g_detailMovie = NULL;
+    g_detailSplash = false;
     if (g_editable)
     {
         HeapFree(GetProcessHeap(), 0, g_editable);

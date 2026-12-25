@@ -1,5 +1,6 @@
 // The weapon setup and suit modules share an in-fiction HUD state and VR panel.
 static UpgradeSnapshot g_weaponSnapshot;
+static char g_weaponTitleId[80];
 static PVOID volatile* g_weaponMenuTable;
 static UpgradeMenuFn g_weaponFrame, g_weaponExit, g_weaponPushData;
 static UpgradeMenuCommand g_weaponCommand;
@@ -30,6 +31,43 @@ static int WeaponPanelSlot(const char* slot)
 static void CaptureWeaponFlash(void* object, const char* method, const UpgradeFlashValue* args, unsigned int count)
 {
     if (!method) return;
+    // Stats arrive before setWeapon, sometimes on a second Flash object.
+    if (args && count==3 && !strcmp(method,"setWeaponInfoStat") && args[0].type==7 && args[0].text && args[1].type==3 && args[2].type==3)
+    {
+        static const char* keys[]={"stat_damage","stat_accuracy","stat_range","stat_rate_of_fire","stat_mobility"};
+        for(int i=0;i<5;i++) if(!strcmp(args[0].text,keys[i]))
+        {
+            if(object!=g_readoutOwner){ g_readoutOwner=object; memset(&g_readout,0,sizeof(g_readout)); }
+            int value=args[2].number;
+            if(value>=0 && value<=10 && (!(g_readout.present&(1u<<i)) || value!=g_readout.values[i])){
+                g_readout.values[i]=value; g_readout.present|=1u<<i; ++g_weaponSnapshot.revision;
+            }
+            break;
+        }
+        return;
+    }
+    if(args && count==2 && !strcmp(method,"setWeapon") && args[0].type==7 && args[1].type==7 &&
+       args[0].text && args[1].text && !strncmp(args[0].text,"@mp_e",5))
+    {
+        if(object!=g_readoutOwner){g_readoutOwner=object;memset(&g_readout,0,sizeof(g_readout));}
+        if(!g_readout.name[0] || strcmp(g_weaponTitleId,args[0].text)){
+            memset(g_readout.name,0,sizeof(g_readout.name));memset(g_readout.description,0,sizeof(g_readout.description));
+            CopyUpgradeText(g_weaponTitleId,sizeof(g_weaponTitleId),args[0].text);
+            typedef const wchar_t* (*LocalTitle)(const char*,const char*,const char*,const char*,const char*);
+            const wchar_t* title=((LocalTitle)(g_upgradeGame+0x5DE670))(args[0].text,NULL,NULL,NULL,NULL);
+            if(!title || !*title || *title==L'@' || !_wcsnicmp(title,L"mp_e",4) || !WideCharToMultiByte(CP_UTF8,0,title,-1,g_readout.name,sizeof(g_readout.name),NULL,NULL))
+                CopyUpgradeText(g_readout.name,sizeof(g_readout.name),args[0].text+5);
+            if(g_upgradeGame && !strncmp(args[1].text,"@hud_tac_",9)){
+                typedef const wchar_t* (*FormatLabel)(const char*,const char*,const char*,const char*,const char*);
+                const wchar_t* s=((FormatLabel)(g_upgradeGame+0x5DE670))(args[1].text,NULL,NULL,NULL,NULL);
+                if(s && *s && *s!=L'@' && wcsncmp(s,L"hud_tac_",8))
+                    WideCharToMultiByte(CP_UTF8,0,s,-1,g_readout.description,sizeof(g_readout.description),NULL,NULL);
+                g_readout.description[511]=0;
+            }
+            ++g_weaponSnapshot.revision;
+        }
+        return;
+    }
     if (!strcmp(method, "clearAttachments_new"))
     {
         g_weaponCapture = object;
@@ -197,6 +235,7 @@ static void UpdateWeaponMenu(void* menu)
     if (LockUpgrades())
     {
         g_upgradeBridge->native = g_weaponSnapshot;
+        g_upgradeBridge->readout = g_weaponInfo && g_weaponInfo==g_readoutOwner ? g_readout : WeaponReadout{};
         ReleaseMutex(g_upgradeMutex);
     }
 }
@@ -207,6 +246,8 @@ static void CloseWeaponMenu(void* menu)
     {
         SetWeaponStockHidden(false);
         g_weaponMenu = g_weaponRows = g_weaponInfo = g_weaponCapture = NULL;
+        g_readoutOwner=NULL;
+        memset(&g_readout,0,sizeof(g_readout));
         g_weaponHidden = false;
         memset(&g_weaponSnapshot, 0, sizeof(g_weaponSnapshot));
         if (g_weaponCycleOnClose)
@@ -248,3 +289,4 @@ static void StartCampaignWeaponMenu()
         !SetCameraProbeSlot(menu + 4, (PVOID)frame, (PVOID)UpdateWeaponMenu))
         StopCampaignWeaponMenu();
 }
+

@@ -1,14 +1,16 @@
 #define AppTitle "Crysis 2 VR"
 #ifndef AppVersion
-#define AppVersion "0.2.1.20261212"
+#define AppVersion "0.3.0"
 #endif
 #ifndef OutputName
-#define OutputName "Crysis2VR-0.2.1-Setup"
+#define OutputName "Crysis2VR-0.3.0-Setup"
 #endif
 
 [Setup]
 #ifdef DisposableInstall
-AppId=Crysis2VR-Disposable-20261211
+AppId=Crysis2VR-Disposable-20261217
+Uninstallable=no
+UsePreviousAppDir=no
 #else
 AppId={{E6F8F190-1318-45ED-B542-E3EA5516468F}
 #endif
@@ -58,6 +60,7 @@ Source: "game.cfg"; DestDir: "{app}\game\USER"; Flags: onlyifdoesntexist uninsne
 Source: "profile-marker"; DestDir: "{app}"; DestName: ".crysis2vr-profile"; Attribs: hidden; Flags: onlyifdoesntexist uninsneveruninstall
 #include PayloadFiles
 
+#ifndef DisposableInstall
 [Icons]
 Name: "{group}\Crysis 2 VR"; Filename: "{app}\Play-Crysis2VR.exe"; WorkingDir: "{app}"; IconFilename: "{app}\Crysis2VR.ico"
 Name: "{group}\Crysis 2 VR (Quest Link)"; Filename: "{app}\Play-Crysis2VR.exe"; Parameters: "Link"; WorkingDir: "{app}"; IconFilename: "{app}\Crysis2VR.ico"
@@ -67,6 +70,7 @@ Name: "{autodesktop}\Crysis 2 VR"; Filename: "{app}\Play-Crysis2VR.exe"; Working
 [Run]
 Filename: "{app}\Play-Crysis2VR.exe"; Description: "Start Crysis 2 VR with Virtual Desktop"; Flags: postinstall nowait skipifsilent unchecked
 
+#endif
 [UninstallDelete]
 Type: files; Name: "{app}\game\gamecrysis2\textures\c2vr\blank_optic_reticle.dds"
 Type: files; Name: "{app}\game\gamecrysis2\objects\weapons\attachments\eotech\eotech.mtl"

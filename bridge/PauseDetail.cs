@@ -53,9 +53,189 @@ internal static unsafe partial class Program
     {
         public NativePauseCommand TitleApply => ApplyBrightness ? NativePauseCommand.ApplyBrightness :
             Apply ? NativePauseCommand.Apply : 0;
+
+        // The frontend can publish the login screen before Flash announces its movie.
+        public bool StartupLogin => Subscreen.EndsWith("cw2_MPLoading.gfx", StringComparison.OrdinalIgnoreCase) ||
+            Screen == 4 && !Splash && Title.Length == 0 && Rows.Length == 0 && Subscreen.Length == 0;
+
+        public bool UsesNativeTitleSurface => !Capturing &&
+            (NativeDialog || !Splash && Rows.Length == 0 && Subscreen.Length > 0 && !StartupLogin);
     }
     private sealed record MenuConfirmation(int Screen, int Revision, NativePauseCommand Action,
         string Title, string Body, string Accept, NativePauseCommand Cancel = 0);
+
+    // Per-campaign cache. Never write to a CSF, metadata file or profile.
+    private static class SavePreview
+    {
+        private static string root;
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string,string> places=new(StringComparer.OrdinalIgnoreCase);
+        private static string pending, loading, location;
+        private static long due, until;
+        private static bool saving;
+        private static readonly System.Text.RegularExpressions.Regex Saved=new(
+            @"saving to '([^']+\.CSF)'.*checkpoint=""([^""]+)""",System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        private static string Short(string file)=>System.Text.RegularExpressions.Regex.Replace(file,@"^.*?(?=\d+_[A-Za-z0-9]+_\d+\.CSF$)","");
+        private static string Clean(string cp){
+            var r=System.Text.RegularExpressions.Regex.Replace(cp,@"^CP\d+[A-Za-z]?_","").Replace('_',' ');
+            r=System.Text.RegularExpressions.Regex.Replace(r,@"(?<=[a-z])(?=[A-Z0-9])"," ");
+            return r.Replace("Gould Apartment Cine","Gould’s Apartment").Replace("Maint Room","Maintenance Room")
+                .Replace("Hoteltop","Hotel Roof").Replace("Hvy Approach","Heavy Approach");
+        }
+        private static void Record(string file,string cp){
+            if(cp.Length>0 && cp!="(null)")places[Short(file)]=Clean(cp);
+        }
+        internal static void Start(string game){
+            root=game;
+            Task.Run(()=>{
+                try{
+                    string logs=Path.Combine(game,"launcher_logs");
+                    if(!Directory.Exists(logs))return;
+                    // Read archived save events once off the render thread, newest first.
+                    var wanted=Directory.EnumerateFiles(Path.Combine(game,"USER","SaveGames"),"*.CSF")
+                        .Select(f=>Short(Path.GetFileName(f))).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                    foreach(var log in Directory.EnumerateFiles(logs,"Game_*.log").OrderByDescending(f=>f).Take(400)){
+                        if(wanted.Count==0)break;
+                        try{
+                            foreach(var line in File.ReadLines(log)){
+                                if(!line.Contains("[SAVE GAME]"))continue;
+                                var m=Saved.Match(line);
+                                if(m.Success && wanted.Remove(Short(m.Groups[1].Value)) && m.Groups[2].Value!="(null)")
+                                    places.TryAdd(Short(m.Groups[1].Value),Clean(m.Groups[2].Value));
+                            }
+                        }catch(IOException){}
+                    }
+                }catch(Exception ex){Console.WriteLine("Checkpoint history unavailable: "+ex.Message);}
+            });
+        }
+        internal static void Observe(string line,long now){
+            if(root==null)return;
+            if(line.Contains("[SAVE GAME]")){
+                var m=Saved.Match(line);
+                if(!m.Success)return;
+                Record(m.Groups[1].Value,m.Groups[2].Value);
+                pending=m.Groups[1].Value;saving=true;due=now+300;until=now+5000;
+            }else if(line.Contains("[CryAction] LoadGame: '")){
+                var parts=line.Split('\'');
+                if(parts.Length<3)return;
+                if(parts[2].Contains("done.")){
+                    if(loading==parts[1] && location!=null)Record(loading,location);
+                    pending=parts[1];saving=false;due=now+1100;until=now+6500;
+                }else{pending=null;loading=parts[1];location=null;}
+            }else if(line.Contains("Loading checkpoint ")){
+                location=line.Split("Loading checkpoint ").Last().Trim();
+            }else if(line.Contains("HUD: Unloading HUD."))pending=null;
+        }
+        private static string Key(string file){
+            if(root==null || Path.GetFileName(file)!=file || !file.EndsWith(".CSF",StringComparison.OrdinalIgnoreCase))return null;
+            var f=new FileInfo(Path.Combine(root,"USER","SaveGames",file));
+            if(!f.Exists)return null;
+            var meta=new FileInfo(Path.ChangeExtension(f.FullName,".meta"));
+            long version=meta.Exists ? meta.LastWriteTimeUtc.Ticks : f.LastWriteTimeUtc.Ticks;
+            return Path.Combine(root,"USER","VRPreviews",file+"."+version+"."+f.Length+".jpg");
+        }
+        internal static string Request(){
+            long now=Environment.TickCount64;
+            if(pending==null || now<due || now>until)return null;
+            due=now+400;
+            try{
+                string name=pending;
+                if(saving){
+                    string dir=Path.Combine(root,"USER","SaveGames");
+                    var match=Directory.EnumerateFiles(dir,"*.CSF").Where(f=>Path.GetFileName(f).Equals(name,StringComparison.OrdinalIgnoreCase) ||
+                        f.EndsWith("_"+name,StringComparison.OrdinalIgnoreCase)).OrderByDescending(File.GetLastWriteTimeUtc).FirstOrDefault();
+                    if(match==null || (DateTime.UtcNow-File.GetLastWriteTimeUtc(match)).TotalSeconds>8)return null;
+                    name=Path.GetFileName(match);
+                }
+                string path=Key(name);
+                if(path==null)return null;
+                pending=null;
+                return File.Exists(path)?null:path;
+            }catch(Exception){pending=null;return null;}
+        }
+        internal static string Describe(string file,out string elapsed,out string number){
+            string[] parts=Path.GetFileNameWithoutExtension(file).Split('_');
+            elapsed="";number="";
+            if(parts.Length>2 && int.TryParse(parts[^1],out int seconds) && seconds>=0){
+                elapsed=$"{seconds/60:00}:{seconds%60:00}";
+                if(int.TryParse(parts[^3],out int id))number=$"#{id:00}";
+            }
+            if(places.TryGetValue(Short(file),out string name))return name;
+            return parts[^1].Equals("crysis",StringComparison.OrdinalIgnoreCase)?"Mission start":"Checkpoint";
+        }
+        internal static Bitmap Picture(string file){
+            try{
+                string path=Key(file);
+                if(path==null || !File.Exists(path) || new FileInfo(path).Length>128000)return null;
+                return new Bitmap(path);
+            }catch(Exception){return null;}
+        }
+    }
+
+    private sealed class SaveFrame : IDisposable
+    {
+        private nint texture;
+        private string dest;
+        private int width,height;
+        private bool rgba;
+        internal void Capture(nint device,nint context,nint image,int wide,int high,int format){
+            if(texture!=0 || (dest=SavePreview.Request())==null)return;
+            int eye=wide/2;
+            width=Math.Min(eye,high*16/9);height=width*9/16;
+            if(width<192 || height<108)return;
+            rgba=format==28 || format==29;
+            var desc=new SharedTextureDesc{Width=(uint)width,Height=(uint)height,Mips=1,ArraySize=1,Format=(uint)format,Samples=1,Usage=3,CpuAccess=0x20000};
+            var create=(delegate* unmanaged<nint,SharedTextureDesc*,nint,out nint,int>)(*(nint**)device)[5];
+            if(create(device,&desc,0,out texture)<0){texture=0;return;}
+            int x=(eye-width)/2,y=(high-height)/2;
+            int* box=stackalloc int[]{x,y,0,x+width,y+height,1};
+            var copy=(delegate* unmanaged<nint,nint,uint,uint,uint,uint,nint,uint,int*,void>)(*(nint**)context)[46];
+            copy(context,texture,0,0,0,0,image,0,box);
+        }
+        internal void Poll(nint context){
+            if(texture==0)return;
+            var map=(delegate* unmanaged<nint,nint,uint,uint,uint,SharedMappedTexture*,int>)(*(nint**)context)[14];
+            SharedMappedTexture data;
+            int hr=map(context,texture,0,1,0x100000,&data);
+            if(hr==unchecked((int)0x887A000A))return;
+            if(hr!=0){Dispose();return;}
+            const int w=256,h=144;
+            var bytes=new byte[w*h*4];
+            int bright=0;
+            try{
+                for(int y=0;y<h;y++){
+                    byte* row=(byte*)data.Data+((4*y+1)*height/(4*h))*data.RowPitch;
+                    byte* lower=(byte*)data.Data+((4*y+3)*height/(4*h))*data.RowPitch;
+                    for(int x=0;x<w;x++){
+                        int l=4*((4*x+1)*width/(4*w)),r=4*((4*x+3)*width/(4*w));
+                        int i=(y*w+x)*4;
+                        for(int c=0;c<3;c++)bytes[i+(rgba?2-c:c)]=(byte)((row[l+c]+row[r+c]+lower[l+c]+lower[r+c]+2)/4);
+                        if(bytes[i+1]>24)bright++;
+                    }
+                }
+            }finally{
+                ((delegate* unmanaged<nint,nint,uint,void>)(*(nint**)context)[15])(context,texture,0);
+                Dispose();
+            }
+            if(bright<w*h/100)return;
+            string file=dest;
+            Task.Run(()=>{
+                try{
+                    Directory.CreateDirectory(Path.GetDirectoryName(file));
+                    using var stream=new MemoryStream();
+                    var gamma=new byte[256];
+                    for(int j=0;j<256;j++)gamma[j]=(byte)Math.Round(255*Math.Pow(j/255.0,0.8));
+                    for(int j=0;j<bytes.Length;j++)bytes[j]=gamma[bytes[j]];
+                    fixed(byte* pixels=bytes){
+                        using var image=new Bitmap(w,h,w*4,PixelFormat.Format32bppRgb,(nint)pixels);
+                        image.Save(stream,ImageFormat.Jpeg);
+                    }
+                    using var output=new FileStream(file,FileMode.CreateNew,FileAccess.Write,FileShare.None);
+                    stream.WriteTo(output);
+                }catch(Exception ex){Console.WriteLine("Checkpoint preview skipped: "+ex.Message);}
+            });
+        }
+        public void Dispose(){if(texture!=0)System.Runtime.InteropServices.Marshal.Release(texture);texture=0;}
+    }
 
     private sealed class PauseDetailFeed : IDisposable
     {
@@ -214,7 +394,7 @@ internal static unsafe partial class Program
         {
             string name=Path.GetFileNameWithoutExtension(filename);
             string[] parts=name.Split('_');
-            if (parts.Length>2 && int.TryParse(parts[^1],out _))
+            if (parts.Length>2 && (int.TryParse(parts[^1],out _) || parts[^1]=="crysis"))
                 return "@vr_checkpoint_"+parts[^2];
             return name;
         }
@@ -279,7 +459,7 @@ internal static unsafe partial class Program
             if (frontend && TitleSettingsBox.Contains(x,y)) return VrSettings;
             if (frontend && detail?.Splash == true)
                 return TitleStartBox.Contains(x,y) ? (int)NativePauseCommand.EnterTitle : 0;
-            if (frontend && detail?.Subscreen.EndsWith("cw2_MPLoading.gfx",StringComparison.OrdinalIgnoreCase) == true)
+            if (frontend && detail?.StartupLogin == true)
                 return TitleStartBox.Contains(x,y) ? (int)NativePauseCommand.ContinueOffline : 0;
             if (frontend && detail?.Rows.Length>0 && TitleHomeBox.Contains(x,y)) return (int)NativePauseCommand.TitleHome;
             if (frontend && detail?.Rows.Length>0 && GameSettingsBox.Contains(x,y)) return (int)NativePauseCommand.Settings;
@@ -365,6 +545,10 @@ internal static unsafe partial class Program
                 int choice = 32 + 3 * (row.NativeIndex >= 0 ? row.NativeIndex : index);
                 bool pointed = hover == choice;
                 string label = PauseMenuText(row.Label, language);
+                if(frontend && row.Id=="vr_load_checkpoint"){
+                    surface.SaveRow(bounds,label,row.Parameter,row.Value,pointed);
+                    continue;
+                }
                 if (row.Type is PauseRowType.Button or PauseRowType.Binding)
                 {
                     surface.Navigation(bounds, label, pointed);
@@ -439,7 +623,7 @@ internal static unsafe partial class Program
             if (detail?.Splash == true)
                 surface.Button(TitleStartBox, VrText(language, "Enter Main Menu", "Открыть главное меню"),
                     hover == (int)NativePauseCommand.EnterTitle);
-            else if (detail?.Subscreen.EndsWith("cw2_MPLoading.gfx", StringComparison.OrdinalIgnoreCase) == true)
+            else if (detail?.StartupLogin == true)
                 surface.Button(TitleStartBox, VrText(language, "Continue Offline", "Продолжить без сети"),
                     hover == (int)NativePauseCommand.ContinueOffline);
             else
@@ -463,3 +647,4 @@ internal static unsafe partial class Program
         }
     }
 }
+

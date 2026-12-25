@@ -1,4 +1,4 @@
-#include <math.h>
+﻿#include <math.h>
 // Opt-in camera checks for the local TestPad build.
 typedef void (*SetViewCameraFn)(void* system, const float* camera);
 
@@ -70,6 +70,9 @@ static void ApplyTestPadPose(float* camera)
     }
 }
 
+#ifdef SUNLAB
+extern "C" void LabPosition136(float*);
+#endif
 static void ObserveViewCamera(void* system, const float* camera)
 {
     g_originalSetViewCamera(system, camera);
@@ -92,6 +95,9 @@ static void ObserveViewCamera(void* system, const float* camera)
     }
 
     float* systemCamera = (float*)((unsigned char*)system + 0x4B0);
+#ifdef SUNLAB
+    LabPosition136(systemCamera);
+#endif
     if (g_campaignCameraProbe && !g_frustumProbe) UpdateCampaignVisibility(systemCamera);
     if (g_livePoseEnabled)
         ApplyTestPadPose(systemCamera);
@@ -185,6 +191,3 @@ static void StopCameraSetterProbe()
     int length = sprintf(line, "Camera setter calls: %ld\n", g_cameraCalls);
     AppendTextFile("camera_setter_probe.txt", line, (unsigned long)length);
 }
-
-
-

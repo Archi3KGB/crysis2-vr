@@ -1,4 +1,4 @@
-typedef void (*CopyDecalEyeFn)(void*, int);
+﻿typedef void (*CopyDecalEyeFn)(void*, int);
 typedef void (*DrawEyeDecalsFn)(void*, int, int, int, int, void*, bool);
 
 static const unsigned char kCopyDecalEyePrologue[] = {0x48, 0x8b, 0xc4, 0x48, 0x89, 0x58, 0x08};
@@ -20,6 +20,17 @@ static void CopyStereoEyeAndTrackDecals(void* stereoRenderer, int eye)
 
 static void DrawFullRightEyeDecals(void* renderer, int first, int last, int list, int batch, void* flush, bool sort)
 {
+    const int s=*(const int*)((const unsigned char*)renderer+0x3008);
+    static int limit;
+    if(g_stereoDecalPair.audit && g_hdrPreparedEye && s>=0 && s<2 && list>=0 && list<18 && batch>=0 && batch<2 && limit<120)
+    {
+        const unsigned char* array = g_forwardStereoModule + 0x3cb850 + ((batch+s*2)*18+list)*16;
+        char line[256];
+        int n=sprintf(line,"eye=%d slot=%d stage=%d list=%d batch=%d sort=%d first=%d last=%d count=%d cap=%d flag=%d\n",
+            g_hdrPreparedEye,s,*(const int*)(g_forwardStereoModule+0x3cb830+s*4),list,batch,(int)sort,first,last,
+            *(const int*)(array+8),*(const int*)(array+12),(int)g_fillNextRightDecalList);
+        ++limit;AppendTextFile("decal-audit.txt",line,n);
+    }
     if (g_fillNextRightDecalList && GetCurrentThreadId() == g_forwardStereoThread &&
         list == 5 && batch == 1 && first == 0 && sort)
     {
@@ -53,6 +64,7 @@ static void WriteDecalRelay(unsigned char* relay, ULONG_PTR target)
     memcpy(relay, jump, sizeof(jump));
 }
 
+#include "ResizeLifetime.h"
 static void StartForwardStereoDecals()
 {
     unsigned char* module = (unsigned char*)GetModuleHandleA("CryRenderD3D11.dll");
@@ -68,6 +80,7 @@ static void StartForwardStereoDecals()
     if (memcmp(copyEye, kCopyDecalEyePrologue, sizeof(kCopyDecalEyePrologue)) != 0 ||
         memcmp(drawCall, kDrawEyeDecalsCall, sizeof(kDrawEyeDecalsCall)) != 0) return;
 
+    g_stereoDecalPair.init(module);
     unsigned char* relay = AllocCaveNear(drawCall);
     if (!relay) return;
     WriteDecalRelay(relay, (ULONG_PTR)DrawFullRightEyeDecals);
@@ -101,12 +114,15 @@ static void StartForwardStereoDecals()
         return;
     }
 
+    resize12::start(module,relay+64);
     static const char active[] = "DX11 stereo forward decal fix active.\n";
     AppendTextFile("forward_stereo_decals.txt", active, sizeof(active) - 1);
 }
 
 static void StopForwardStereoDecals()
 {
+    resize12::stop();
+    g_stereoDecalPair.finish();
     if (!g_forwardStereoModule) return;
     WriteBytes(g_forwardStereoModule + 0xd485f, kDrawEyeDecalsCall, sizeof(kDrawEyeDecalsCall));
     WriteBytes(g_forwardStereoModule + 0xecca0, kCopyDecalEyePrologue, sizeof(kCopyDecalEyePrologue));

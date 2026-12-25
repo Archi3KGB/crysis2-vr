@@ -101,7 +101,10 @@ static void InspectCampaignOptics(void* item, ULONGLONG now)
         "Objects/Weapons/Attachments/EoTech/RedDot.dds",
         "Objects/Weapons/Attachments/EoTech/RedDot.tif",
         "Objects/Weapons/Attachments/Scope_Sniper/Textures/crosshair_2.dds",
-        "Objects/Weapons/Attachments/Scope_Assault/Textures/crosshair_2.dds"
+        "Objects/Weapons/Attachments/Scope_Assault/Textures/crosshair_2.dds",
+        "Scripts/PerkInfo/PerkInfo.xml",
+        "Scripts/Entities/Items/Crysis2/Weapons/Humans/Swarmer.xml",
+        "Scripts/Entities/Items/Crysis2/ammo/humans/swarmermissile.xml"
     };
     const size_t capacity = 1024 * 1024;
     char* data = (char*)malloc(capacity);
@@ -115,7 +118,7 @@ static void InspectCampaignOptics(void* item, ULONGLONG now)
         if (size && size <= capacity)
         {
             char output[80], line[180];
-            sprintf(output, "optic-asset-%02u.txt", i);
+            sprintf(output, i>35?"swarm-audit-%02u.txt":"optic-asset-%02u.txt", i);
             FILE* file = fopen(output, "wb");
             if (file) { fwrite(data, 1, size, file); fclose(file); }
             AppendTextFile("optics-audit.log", line,

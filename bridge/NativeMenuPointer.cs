@@ -21,26 +21,32 @@ internal static unsafe partial class Program
             return gamePid!=0 && gamePid==owner ? window : 0;
         }
 
-        public void Update(uint gamePid, Vector2? target, ButtonState pressed)
+        public static Pose CursorPose(Quad panel, Vector2 point)
+            => new MenuPlane(panel.Pose, 0, panel.Image.Width, panel.Width, panel.Height).Point(point, 0.006f);
+
+        public bool Update(uint gamePid, Vector2? target, ButtonState pressed)
         {
             nint window=FocusedGame(gamePid);
             if (window==0 || target is not Vector2 point)
             {
                 trigger.TryPress(false,false);
-                return;
+                return false;
             }
-            if (!ReadClientRect(window,out MenuRect rect) || rect.Right<=1 || rect.Bottom<=1) return;
+            if (!ReadClientRect(window,out MenuRect rect) || rect.Right<=1 || rect.Bottom<=1) return false;
             var position=new MenuPoint
             {
                 X=Math.Clamp((int)(point.X*rect.Right),0,rect.Right-1),
                 Y=Math.Clamp((int)(point.Y*rect.Bottom),0,rect.Bottom-1)
             };
             if (!ClientToScreen(window,ref position) || FocusedGame(gamePid)!=window ||
-                !SetCursorPos(position.X,position.Y)) return;
-            if (!trigger.TryPress(pressed.Active!=0,pressed.Pressed!=0) || FocusedGame(gamePid)!=window) return;
-            CampaignMouseInput down=new(){Flags=2}, up=new(){Flags=4};
-            if (SendInput(1,in down,sizeof(CampaignMouseInput))==1)
-                SendInput(1,in up,sizeof(CampaignMouseInput));
+                !SetCursorPos(position.X,position.Y)) return false;
+            if (trigger.TryPress(pressed.Active!=0,pressed.Pressed!=0) && FocusedGame(gamePid)==window)
+            {
+                CampaignMouseInput down=new(){Flags=2}, up=new(){Flags=4};
+                if (SendInput(1,in down,sizeof(CampaignMouseInput))==1)
+                    SendInput(1,in up,sizeof(CampaignMouseInput));
+            }
+            return true;
         }
 
         public void Back(uint gamePid)

@@ -1,6 +1,8 @@
 # Crysis 2 VR
 
-A free, unofficial PCVR mod for the original 2011 Crysis 2 campaign. The mod adds stereoscopic rendering, tracked hands, two-handed weapons, a wrist HUD, and VR menus.
+A free, unofficial PCVR mod for the original 2011 Crysis 2 campaign. The mod adds stereoscopic rendering, tracked hands, two-handed weapons, an adjustable forearm HUD, and VR menus.
+
+[What's new in 0.3.0](https://github.com/Archi3KGB/crysis2-vr/releases/tag/v0.3.0) · [Controller guide](installer/Readme.txt)
 
 ## Download and install
 
@@ -9,7 +11,7 @@ A free, unofficial PCVR mod for the original 2011 Crysis 2 campaign. The mod add
 3. For a fresh install, choose a separate destination with about 10 GB free. Setup copies files from your own installation and includes its own .NET Desktop Runtime. To update, select your current Crysis 2 VR folder and accept the overwrite confirmation. Setup replaces changed or missing mod files and keeps your saves and settings. Setup is unsigned.
 4. Connect your headset and wake both controllers before launching. From the Start menu, choose **Crysis 2 VR** for Virtual Desktop, **Crysis 2 VR (Quest Link)** for Link, or **Crysis 2 VR (System OpenXR)** for the system runtime. Focus the windowed game if input stops. On the first-run brightness screen, select **Apply**.
 
-Open **VR Settings → How to Play** for the controller guide. It covers movement, weapons, the suit selector and modules, visor, grenades, and vehicles. Open Pause with **Y** on foot. **Quit Game** closes the app after confirmation.
+Open **VR Settings → How to Play** for the controller guide. It covers movement, weapons, suit shortcuts and modules, visor, grenades, and vehicles. Open Pause with **Y** on foot. **Quit Game** closes the app after confirmation.
 
 ## Saves and feedback
 
@@ -27,7 +29,9 @@ Crysis 2 VR is free. If you enjoy the mod and would like to support its continue
 
 ## Source and credits
 
-`native/` is the 64-bit launcher and game integration. `bridge/` contains the OpenXR integration and VR menus. `launcher/` contains the Start menu launcher, and `installer/` contains the Windows Setup project. Setup requires a built mod payload, the redistributable Windows Desktop Runtime, and a compatible x64 Crysis 2 Mod SDK source installation for validation.
+`native/` is the 64-bit launcher and game integration. `bridge/` contains the OpenXR integration and VR menus. `launcher/` contains the Start menu launcher, and `installer/` contains the Windows Setup project. The 0.3.0 source snapshot includes the rendering code and campaign scripts. Building the release also requires external tools, the NVIDIA NGX SDK and a configured build environment. Setup requires a built mod payload, the redistributable Windows Desktop Runtime, and a compatible x64 Crysis 2 Mod SDK source installation for validation.
+
+Special thanks to **Martysl1 (Martin)** for Advanced AA, per-eye DLAA and DLSS, stereo corrections, and experimental Pimax compatibility work.
 
 The launcher builds on [Rowelka's 64-bit launcher](https://github.com/Rowelka/crysis2-64bit). See [licenses](licenses/) for the Crytek SDK agreement and third-party credits.
 

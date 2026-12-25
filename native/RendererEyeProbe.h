@@ -1,3 +1,4 @@
+extern "C" void AAProject(float*,int); extern "C" void AAStop();
 #include <math.h>
 extern "C" void* _ReturnAddress(void);
 #pragma intrinsic(_ReturnAddress)
@@ -39,6 +40,8 @@ static HANDLE g_rendererEyeMap;
 static const void* g_rendererEyeData;
 static ULONGLONG g_nextRendererEyeOpen;
 static RendererEyePacket g_renderPair;
+#include "StereoPoseGate.h"
+static StereoPoseGate g_poseGate;
 static float g_eyePairZoomScale = 1.0f;
 static bool g_eyePairScope;
 static ULONGLONG g_completedEyeTick;
@@ -55,14 +58,15 @@ struct StereoForearm
 {
     float wrist[3], elbow[3], dorsal[3], radius;
     float menuHand[kMenuHandPoints][3], menuHandScale;
+    float mapPose[4]; // horizontal camera position and facing in level space
 };
-C_ASSERT(sizeof(StereoForearm) == 296);
+C_ASSERT(sizeof(StereoForearm) == 312);
 static StereoForearm g_eyeForearm[2];
 struct MenuEyeDepth
 {
     float horizontal, vertical, farClip;
 };
-static MenuEyeDepth g_menuEyeDepth[2][2];
+
 static void CaptureCampaignForearm(const float* camera, StereoForearm& sample, bool menuOnly = false);
 static int RendererCommandSlot(void* renderer)
 {
@@ -104,6 +108,9 @@ static void AcceptRendererFrameRequest()
                 break;
             ReadRendererEyePacket();
         }
+        // The producer commits under the mutex, then signals the auto-reset
+        // event. Close the deadline race without increasing the 8 ms budget.
+        if (g_renderPair.key <= g_lastRenderRequest) ReadRendererEyePacket();
     }
 
     if (g_renderPair.key <= g_lastRenderRequest)
@@ -117,11 +124,32 @@ static void AcceptRendererFrameRequest()
     ++g_renderRequests;
 }
 
+// Move the existing paced wait ahead of the hand read. Reuse this exact
+// packet at pass zero, even when a newer request arrives mid-update.
+static RendererEyePacket stagedEyes;
+static ULONGLONG stagedAt;
+static void StageHandEyes(){
+    if(!g_rendererPaced || !g_rendererUseLiveEyes || !g_rendererEyeData ||
+        !g_rendererEyeMutex || !g_sharedSceneActive || CampaignPresentationIsFlat()){
+        stagedAt=0;return;
+    }
+    if(stagedAt && GetTickCount64()-stagedAt<8)return;
+    RendererEyePacket previous=g_renderPair;
+    g_renderPair.tick=0;
+    ReadRendererEyePacket();
+    AcceptRendererFrameRequest();
+    stagedEyes=g_renderPair;
+    stagedAt=GetTickCount64();
+    g_renderPair=previous;
+}
 static const float* ReadRendererEye(int pass, bool firstIsLeft = false)
 {
     const ULONGLONG now = GetTickCount64();
-    if (pass == 0)
-    {
+    if(pass==0 && firstIsLeft && stagedAt && now-stagedAt<40){
+        g_renderPair=stagedEyes;
+        stagedAt=0;
+    }else if(pass==0){
+        stagedAt=0;
         g_renderPair.tick = 0;
         if (!g_rendererEyeData && now >= g_nextRendererEyeOpen)
         {
@@ -137,6 +165,7 @@ static const float* ReadRendererEye(int pass, bool firstIsLeft = false)
         if (g_rendererPaced && firstIsLeft) AcceptRendererFrameRequest();
     }
     ULONGLONG sampled = GetTickCount64();
+    if(firstIsLeft)return g_poseGate.get(g_renderPair,pass,sampled,GetCurrentThreadId(),g_rendererPaced);
     if (!g_renderPair.tick || g_renderPair.tick > sampled || sampled - g_renderPair.tick > 250) return NULL;
     const float* data = g_renderPair.eyes[firstIsLeft ? pass : 1 - pass];
     for (int i = 0; i < 16; ++i)
@@ -202,6 +231,7 @@ static bool ApplyRoomTurnBasis(float* matrix, float yaw)
 }
 
 static bool CampaignLensEnabled();
+static void SightCamera124(const float*,int,LONG64,bool,bool);
 
 static void SetEyeLens(float* camera, float horizontal, float vertical)
 {
@@ -248,6 +278,7 @@ static void ObserveRendererEye(void* renderer, const float* camera)
         (fabs(camera[3]) < 32768.0 && fabs(camera[7]) < 32768.0 && fabs(camera[11]) < 32768.0 &&
          camera[18] > 0.01f && camera[18] < 2.0f) :
         (camera[3] > 1010.0f && camera[3] < 1038.0f && camera[7] > 1010.0f && camera[7] < 1038.0f));
+    if (eye == 0 && commandSlot >= 0) InterlockedExchange64(g_eyeSlotKey + commandSlot, 0);
     if (!eligibleCamera || CampaignPresentationIsFlat())
     {
         if (eye == 0) g_renderPair.tick = 0;
@@ -264,7 +295,6 @@ static void ObserveRendererEye(void* renderer, const float* camera)
     const float baseFov = camera[12];
     const float baseY = nearPlane * (float)tan(baseFov * 0.5f);
     const float baseX = baseY * camera[15];
-    if (eye == 0 && commandSlot >= 0) InterlockedExchange64(g_eyeSlotKey + commandSlot, 0);
     const float* live = g_rendererUseLiveEyes ? ReadRendererEye(eye, g_sharedSceneActive) : NULL;
     if (live && g_sharedSceneActive)
     {
@@ -327,7 +357,8 @@ static void ObserveRendererEye(void* renderer, const float* camera)
                 if (campaign && !scripted && !vehicle) ApplyCampaignHeadClearance(eyeCamera, g_sharedSceneActive ? 1 - (g_sharedSceneSameCamera ? 0 : eye) : eye);
             }
             const ULONGLONG now = GetTickCount64();
-            if (now >= g_nextRendererEyeLog[eye])
+            static const bool traceEyePose = strstr(GetCommandLineA(),"-vr-room-turn-basis-check") || strstr(GetCommandLineA(),"-vr-log-eye-poses");
+            if (traceEyePose && now >= g_nextRendererEyeLog[eye])
             {
                 g_nextRendererEyeLog[eye] = now + 500;
                 char report[400];
@@ -368,17 +399,10 @@ static void ObserveRendererEye(void* renderer, const float* camera)
         if (eye == 0) memcpy(g_sharedSceneFirstCamera, camera, sizeof(g_sharedSceneFirstCamera));
         else memcpy(eyeCamera, g_sharedSceneFirstCamera, sizeof(g_sharedSceneFirstCamera));
     }
-    if (g_sharedSceneActive && commandSlot >= 0)
-    {
-        MenuEyeDepth& depth = g_menuEyeDepth[commandSlot][eye];
-        memset(&depth, 0, sizeof(depth));
-        if (live && g_symmetricEyes && g_eyeForearm[commandSlot].menuHandScale > 0.0f)
-        {
-            depth.vertical = (float)tan(eyeCamera[12] * 0.5f);
-            depth.horizontal = depth.vertical * eyeCamera[15];
-            depth.farClip = eyeCamera[24];
-        }
-    }
+    if (live && g_sharedSceneActive && g_symmetricEyes)
+        SightCamera124(eyeCamera,eye,g_renderPair.key,campaign && !vehicle && !scripted && !scope,
+            fabs(zoomScale-1.f)>.01f);
+    if (live && g_sharedSceneActive && g_symmetricEyes) AAProject(eyeCamera,eye);
     if (FloorDistanceAuditEnabled() && !FloorDistanceAuditMono()) ObserveFloorCamera(camera, eye);
     g_rendererCameraOriginal(renderer, camera);
     if (live || g_applyQuestFrustum) memcpy(eyeCamera + 26, saved, sizeof(saved));
@@ -452,9 +476,9 @@ static void StopRendererEyeProbe()
     if (g_rendererFrameRequest) CloseHandle(g_rendererFrameRequest);
     if (g_rendererPaced)
     {
-        char report[140];
-        const int length = sprintf(report, "XR requests accepted=%u waits=%u without fresh request=%u\n",
-            g_renderRequests, g_renderWaits, g_renderTimeouts);
+        char report[256];
+        const int length = sprintf(report, "XR requests accepted=%u waits=%u without fresh request=%u expired between eyes=%u invalid poses=%u stale repeats skipped=%u expired fresh=%u\n",
+            g_renderRequests, g_renderWaits, g_renderTimeouts,g_poseGate.expired,g_poseGate.invalid,g_poseGate.skipped,g_poseGate.expiredFresh);
         AppendTextFile("renderer_eye_probe.txt", report, (unsigned long)length);
     }
 }

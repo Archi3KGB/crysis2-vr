@@ -9,18 +9,20 @@ internal static unsafe partial class Program
 {
     private enum CampaignPrompt : byte
     {
-        None, Use, Pickup, Swap, Grab, PowerKick, DetachGun, LeaveGun, Tag, CloseVisor, Look, Crouch, Jump, HoldDoor, Padlock, OpenDoor, OpenVisor, ZoomVisor, Armor, Cloak, Nanovision, Fire, WeaponSetup, Explosives, FindAmmo, Slide, Ledge, LeanLeft, LeanRight, LeanOver, LookAt, Special, ThrowObject, ReloadCheckpoint, OpenGate, SuitModules, VehiclePrimary, VehicleSecondary, EnterVehicle, ReleaseGrab
+        None, Use, Pickup, Swap, Grab, PowerKick, DetachGun, LeaveGun, Tag, CloseVisor, Look, Crouch, Jump, HoldDoor, Padlock, OpenDoor, OpenVisor, ZoomVisor, Armor, Cloak, Nanovision, Fire, WeaponSetup, Explosives, FindAmmo, Slide, Ledge, LeanLeft, LeanRight, LeanOver, LookAt, Special, ThrowObject, ReloadCheckpoint, OpenGate, SuitModules, VehiclePrimary, VehicleSecondary, EnterVehicle, ReleaseGrab, PullLeft, PullRight, Hang, Haul, CrawlForward, Rise, Doorbell, Revive, Advance, Inject, SceneThrow, Strike, ExitDamaged, Steady, VisionOff, CatalystInfo, WeakSpot, CoverInfo, ReleaseSwarmer
     }
 
     private readonly record struct EquipmentStatus(bool HasAmmo, int Magazine, int Reserve, int Belt, bool HasEnergy, int Energy, bool LowEnergy = false);
-    private readonly record struct CampaignInterfaceFrame(CampaignPrompt Prompt, int Zoom, string Notice, EquipmentStatus Equipment = default, WristStatus Status = default, bool AmmoPickup = false, string Subtitle = "", bool SuitThumbRest = false, VrButtonBindings? ButtonBindings = null, bool RightStickMovement = false);
-    private enum QuestPromptGlyph { Grip, HoldGrip, Punch, HoldStick, X, Y, Trigger, Headset, StickUp, StickDown, RightStickClick, LeftStickClick, LeftTrigger, A, B, ThumbRest, Unbound }
+    private readonly record struct CampaignInterfaceFrame(CampaignPrompt Prompt, int Zoom, string Notice, EquipmentStatus Equipment = default, WristStatus Status = default, bool AmmoPickup = false, string Subtitle = "", bool SuitThumbRest = false, VrButtonBindings? ButtonBindings = null, bool RightStickMovement = false, int SceneHint = 0);
+    private enum QuestPromptGlyph { Grip, HoldGrip, Punch, HoldStick, X, Y, Trigger, Headset, StickUp, StickDown, RightStickClick, LeftStickClick, LeftTrigger, A, B, ThumbRest, Unbound, PropLeft, PropRight, PropEither, Touch, Helix, Target, Shield }
     private readonly record struct PromptText(string Action, QuestPromptGlyph Control, bool LeftStick = false);
 
     private sealed class CampaignInterfaceSource : IDisposable
     {
-        private const string MapName = @"Local\Crysis2-XR-Interface-v5";
-        private const int ByteCount = 296;
+        private const string MapName = @"Local\Crysis2-XR-Interface-v7";
+        private const int ByteCount = WristContacts.ByteCount;
+        public bool ReadContacts(WristContacts contacts,long now,WristMap level) =>
+            level==null ? contacts.Clear() : contacts.Update(view,now,level.Width,level.Height);
         private const int Heartbeat = 0, Prompt = 8, PromptShown = 16, Visor = 24, Zoom = 32, ZoomShown = 40;
         private const int NoticeVersion = 48, NoticeTick = 56, NoticeStart = 64, NoticeCapacity = 192;
         private const int Ammunition = 256, SuitEnergy = 264, EquipmentShown = 272, Modes = 280, AmmoNotice = 288;
@@ -44,7 +46,7 @@ internal static unsafe partial class Program
         public CampaignPrompt ActivePrompt(long now)
         {
             long prompt = view.ReadInt64(Prompt);
-            return Fresh(prompt >> 8, now, 450) && (byte)prompt <= (byte)CampaignPrompt.ReleaseGrab
+            return Fresh(prompt >> 8, now, 450) && (byte)prompt <= (byte)CampaignPrompt.ReleaseSwarmer
                 ? (CampaignPrompt)(byte)prompt : CampaignPrompt.None;
         }
 
@@ -115,21 +117,38 @@ internal static unsafe partial class Program
         private readonly VrQuadTexture texture, wristTexture;
         private readonly TacticalVisorOverlay visor;
         private CampaignInterfaceFrame last, prepared;
+        private bool sceneOverride;
         private EquipmentStatus lastEquipment;
         private WristStatus lastStatus;
         private VrLanguage lastLanguage;
         private bool haveImage, haveWristImage;
+        public ScarabReloadMount? AmmoForDisplay;
+        private long wristStart,lastVisible;
+        private int lastOpen;
+        private int radarRoll;
+        private long nextRoll;
+        private long revealStart, retractStart, lastHudTick;
+        private int lastReveal, retractFrom;
+        private CampaignPrompt revealed, currentPrompt;
+        private int revealedHint;
         private EnergyMeterAnimation energyMeter;
         private float lastDrawnEnergy;
         private int lastWarningPulse;
         private VrLanguage lastWristLanguage;
-        private int lastWristOpacity;
+        private int lastWristOpacity, lastShimmer;
+        private long transitionStart=-1000, mapTick;
+        private WristSuitMode outgoingSuit;
+        private string level;
+        private WristMap radar;
+        private WristMap.Sample mapSample,lastMap;
+        private readonly WristContacts contacts=new();
 
         public CampaignInterfaceOverlay(nint instance, nint session, nint context, bool sharpVisor)
         {
             texture = new VrQuadTexture(instance, session, context, CampaignInterfaceLayout.Width, CampaignInterfaceLayout.Height);
             try
             {
+                WristHud.WarmSweeps();
                 wristTexture = new VrQuadTexture(instance, session, context, WristHud.Width, WristHud.Height);
                 if (sharpVisor) visor = new TacticalVisorOverlay(instance, session, context);
             }
@@ -147,23 +166,72 @@ internal static unsafe partial class Program
 
         public int Prepare(nint headSpace, nint localSpace, EyeView leftEye, StereoForearmPose? forearm, Quad* target,
             VehicleSeat seat, long now, VrLanguage language, out bool headShown, out bool wristShown, bool promptOnly = false,
-            VrFitProfile fit = null, bool suitThumbRest = false)
+            VrFitProfile fit = null, bool suitThumbRest = false, bool scarabBoltPending = false, bool scarabIndexSlider = false, int sceneHint = 0, Pose? otherEye = null, CampaignHudState hudState = null)
         {
             prepared = source.Read(now, seat);
+            // Only the rendered card changes. Keep the original ID for the game acknowledgement.
+            int prop = !promptOnly && seat == VehicleSeat.OnFoot && fit?.InteractionPrompts != false
+                ? CampaignInterfaceLayout.PropHint(prepared.Prompt, sceneHint) : 0;
+            if(hudState?.CellReady(now,prepared.Prompt)==true && prop!=8)prop=0;
+            sceneOverride = prop != 0;
             if (promptOnly) prepared = new CampaignInterfaceFrame(prepared.Prompt, 0, "", Subtitle: prepared.Subtitle);
             var hud = prepared with { Equipment = default, Status = default, SuitThumbRest = suitThumbRest,
                 ButtonBindings = fit?.ButtonBindings,
                 RightStickMovement = fit?.RightStickMovement == true,
-                Prompt = fit?.InteractionPrompts == false ? CampaignPrompt.None : prepared.Prompt };
+                SceneHint = prop,
+                Prompt = fit?.InteractionPrompts == false || prop == 8 ? CampaignPrompt.None :
+                    !promptOnly && !sceneOverride && seat==VehicleSeat.OnFoot && hudState?.CellReady(now,prepared.Prompt)==true ? CampaignPrompt.Use :
+                    !promptOnly && seat == VehicleSeat.OnFoot && hudState?.Doorbell(now)==true &&
+                    prepared.Prompt is CampaignPrompt.None or CampaignPrompt.Use or CampaignPrompt.LeanLeft or CampaignPrompt.LeanRight or CampaignPrompt.LeanOver
+                    ? CampaignPrompt.Doorbell : sceneOverride ? CampaignPrompt.Grab : prepared.Prompt };
+            if (!promptOnly && scarabBoltPending && fit?.InteractionPrompts != false && string.IsNullOrWhiteSpace(hud.Notice))
+                hud = hud with { Notice = scarabBoltPending && scarabIndexSlider
+                    ? VrText(language, "Left Trigger · Drag & release or tap with palm", "Левый курок · Потяните и отпустите или коснитесь ладонью")
+                    : VrText(language, "Left Grip · Slide forward", "Левый хват · Сдвиньте затвор вперёд") };
             headShown = hud.Prompt != CampaignPrompt.None || hud.Zoom > 0 || hud.AmmoPickup || !string.IsNullOrWhiteSpace(hud.Notice) ||
                 !string.IsNullOrWhiteSpace(hud.Subtitle);
+            if(hud.Prompt==CampaignPrompt.Use && !promptOnly && !sceneOverride && seat==VehicleSeat.OnFoot && hudState?.CellReady(now,prepared.Prompt)==true){
+                sceneOverride=true;hud=hud with {SceneHint=9};
+            }
+            if(!promptOnly && !sceneOverride && fit?.InteractionPrompts!=false && hudState!=null && hudState.PanelAck>0 && now-hudState.PanelAck<360 && hud.Prompt is CampaignPrompt.None or CampaignPrompt.Grab or CampaignPrompt.Use){
+                hud=hud with {Prompt=CampaignPrompt.Use,SceneHint=10};headShown=true;sceneOverride=true;
+            }
+            if(hud.Prompt==CampaignPrompt.Doorbell) sceneOverride=true; currentPrompt=hud.Prompt;
+            // A fresh cue always takes precedence over the previous cue's exit.
+            if(now-lastHudTick>250 || fit?.InteractionPrompts==false || prop==8 || lastLanguage!=language){
+                revealed=CampaignPrompt.None;retractStart=0;
+            }
+            lastHudTick=now;
+            int reveal=12;
+            if(hud.Prompt!=CampaignPrompt.None){
+                // The finale pulses Jump for 200 ms with short gaps between pulses.
+                long revealStep = hud.Prompt==CampaignPrompt.Jump ? 10L : 28L;
+                if(hud.Prompt!=revealed || hud.SceneHint!=revealedHint){
+                    revealStart=now;revealed=hud.Prompt;revealedHint=hud.SceneHint;
+                }else if(retractStart!=0){
+                    revealStart=now-(lastReveal-1)*revealStep;
+                }
+                retractStart=0;
+                reveal=hud.SceneHint==10?12:1+(int)Math.Clamp((now-revealStart)/revealStep,0L,11L);
+                if(hud.Prompt==CampaignPrompt.Revive && reveal==12 && (now-revealStart)%800<115)reveal=10;
+            }else if(revealed!=CampaignPrompt.None){
+                if(retractStart==0){retractStart=now;retractFrom=lastReveal;}
+                // Bridge visual gaps only. Never extend the action's input window.
+                long grace = revealed==CampaignPrompt.Jump ? 155L : 0L;
+                reveal=retractFrom-(int)(Math.Max(0L,now-retractStart-grace)/15);
+                if(reveal>0){
+                    hud=hud with {Prompt=revealed,SceneHint=revealedHint};
+                    headShown=true;
+                }else {revealed=CampaignPrompt.None;retractStart=0;reveal=12;}
+            }
             int layers = 0;
             if (headShown)
             {
-                if (!haveImage || hud != last || language != lastLanguage)
+                if (!haveImage || hud != last || language != lastLanguage || reveal!=lastReveal)
                 {
-                    using var panel = CampaignInterfaceLayout.Draw(hud, language);
-                    texture.Upload(panel);
+                    using var panel = CampaignInterfaceLayout.Draw(hud, language,reveal);
+                    lastReveal=reveal;
+                    texture.Upload(panel); if(hud.Prompt==CampaignPrompt.Doorbell && last.Prompt!=hud.Prompt) Console.WriteLine("Doorbell tap prompt uploaded");
                     last = hud;
                     lastLanguage = language;
                     haveImage = true;
@@ -175,18 +243,49 @@ internal static unsafe partial class Program
             Pose placement = default;
             int opacity = fit?.WristHudOpacity ?? 90;
             wristShown = fit?.WristHudEnabled != false && seat == VehicleSeat.OnFoot && (gear.HasAmmo || gear.HasEnergy) &&
-                WristHud.TryPlace(leftEye.Pose, forearm, out placement);
+                WristHud.TryPlace(leftEye.Pose, forearm, out placement, otherEye,fit);
             float energy = energyMeter.Update(wristShown ? gear : default, now);
             if (wristShown)
             {
                 // The meter's animation accounts for energy changes independently of ammo and mode updates.
+                if(lastVisible==0||now-lastVisible>120)wristStart=now;
+                lastVisible=now;
+                int opening=(int)Math.Clamp((now-wristStart)/24,0,16);
+                bool extra=AmmoForDisplay is {} feed && feed.Loaded==gear.Magazine && feed.Loaded==feed.Capacity+1;
+                if(now>=nextRoll || opening==0){
+                    radarRoll=(int)MathF.Round(WristHud.RadarAngle(leftEye.Pose,otherEye,placement,(fit?.WristSize??100)*.01f)/2)*2;
+                    nextRoll=now+33;
+                }
+                int openKey=opening+(extra?32:0)+64*radarRoll;
                 var displayGear = gear with { Energy = 0 };
                 int pulse = energyMeter.WarningPulse;
-                if (!haveWristImage || displayGear != lastEquipment || prepared.Status != lastStatus ||
+                bool contactsChanged=false;
+                if(level!=hudState?.Level){
+                    contactsChanged=contacts.Clear();
+                    radar?.Dispose();
+                    level=hudState?.Level;
+                    radar=WristMap.Load(hudState?.GameDirectory,level);
+                    mapTick=0;
+                }
+                if(now>=mapTick){
+                    mapSample=radar?.Locate(forearm.Value.MapPose)??default;
+                    contactsChanged|=source.ReadContacts(contacts,now,mapSample.Level);
+                    mapTick=now+66;
+                }
+                if(haveWristImage && prepared.Status.Suit!=lastStatus.Suit){
+                    outgoingSuit=lastStatus.Suit;
+                    transitionStart=now;
+                }
+                long elapsed=now-transitionStart;
+                int shimmer=elapsed>=0 && elapsed<WristHud.SweepFrames*WristHud.FrameMs
+                    ? 1+(int)(elapsed/WristHud.FrameMs) : 0;
+                if (lastOpen!=openKey || !haveWristImage || contactsChanged || lastMap!=mapSample || shimmer!=lastShimmer || displayGear != lastEquipment || prepared.Status != lastStatus ||
                     energy != lastDrawnEnergy || pulse != lastWarningPulse || opacity != lastWristOpacity ||
                     pulse != 0 && language != lastWristLanguage)
                 {
-                    using var cuff = WristHud.Draw(gear, prepared.Status, energy, pulse, language);
+                    using var cuff = WristHud.Draw(gear, prepared.Status, energy, pulse, language, mapSample, shimmer, contacts, outgoingSuit,opening,extra,radarRoll);
+                    lastOpen=openKey;
+                    lastMap=mapSample;lastShimmer=shimmer;
                     wristTexture.Upload(cuff, opacity);
                     lastEquipment = displayGear;
                     lastStatus = prepared.Status;
@@ -196,7 +295,8 @@ internal static unsafe partial class Program
                     lastWristOpacity = opacity;
                     haveWristImage = true;
                 }
-                target[layers++] = wristTexture.Place(localSpace, placement, WristHud.WidthMeters, WristHud.HeightMeters);
+                float size=(fit?.WristSize??100)*.01f;
+                target[layers++] = wristTexture.Place(localSpace, placement, WristHud.WidthMeters*size, WristHud.HeightMeters*size);
             }
             if (!promptOnly && visor?.PrepareMarkers(headSpace, prepared.Status.Visor, leftEye, now, language, target + layers) == true) layers++;
             if (!promptOnly && visor?.Prepare(headSpace, prepared.Status.Visor, now, language, target + layers) == true) layers++;
@@ -209,7 +309,7 @@ internal static unsafe partial class Program
             if (!gameplay) energyMeter = default;
             source.Acknowledge(gameplay, prepared with
             {
-                Prompt = headShown ? last.Prompt : CampaignPrompt.None,
+                Prompt = sceneOverride ? prepared.Prompt : headShown ? currentPrompt : CampaignPrompt.None,
                 Zoom = headShown ? prepared.Zoom : 0,
                 Subtitle = headShown ? prepared.Subtitle : "",
                 Equipment = wristShown ? prepared.Equipment : default
@@ -220,6 +320,7 @@ internal static unsafe partial class Program
         {
             source.Dispose();
             visor?.Dispose();
+            radar?.Dispose();
             wristTexture.Dispose();
             texture.Dispose();
         }
@@ -244,7 +345,7 @@ internal static unsafe partial class Program
                 return 0;
             }
 
-            if (equipment.LowEnergy)
+            if (equipment.Energy < 15)
             {
                 if (WarningPulse == 0) warningStart = now;
                 int phase = (int)(((now - warningStart) / 200) % 4);
@@ -280,99 +381,108 @@ internal static unsafe partial class Program
         private static readonly RectangleF PromptBounds = new(148, 472, 784, 104);
         private static readonly RectangleF NoticeBounds = new(190, 25, 700, 82);
         private static readonly RectangleF ZoomBounds = new(862, 140, 166, 110);
-        private static readonly Color PromptTeal = Color.FromArgb(64, 164, 153);
-        private static readonly Bitmap GripGlyph = LoadGlyph("quest_grip_left");
-        private static readonly Bitmap StickGlyph = LoadGlyph("quest_stick_l_press");
-        private static readonly Bitmap XGlyph = LoadGlyph("quest_button_x");
-        private static readonly Bitmap TriggerGlyph = LoadGlyph("quest_trigger_right");
-
-        private static Bitmap LoadGlyph(string name)
+        private static readonly Color PromptTeal = Color.FromArgb(4,28,30);
+        // Preserve the prompt's width budget even for long translations.
+        private static void DrawPrompt(Graphics g, PromptText label) => DrawHexPrompt(g,label,12);
+        private static void DrawHexPrompt(Graphics g, PromptText label,int phase)
         {
-            using var stream = typeof(Program).Assembly.GetManifestResourceStream($"QuestGlyphs.{name}.png")
-                ?? throw new InvalidOperationException($"Missing embedded Quest glyph {name}.");
-            using var image = Image.FromStream(stream);
-            return new Bitmap(image);
+            string action=label.Action.ToUpperInvariant();
+            using var regular=new Font("Bahnschrift",28,FontStyle.Bold,GraphicsUnit.Pixel);
+            float available=PromptBounds.Width-124;
+            float measured=g.MeasureString(action,regular).Width;
+            using var font=new Font("Bahnschrift",28*Math.Min(1,available/Math.Max(1,measured)),FontStyle.Bold,GraphicsUnit.Pixel);
+            float w=g.MeasureString(action,font).Width;
+            float x=PromptBounds.X+(PromptBounds.Width-78-w)/2, y=PromptBounds.Y+PromptBounds.Height/2;
+            var saved=g.Save();
+            try {
+                g.TranslateTransform(x+32,y);
+                float end=46+w;
+                static float Smooth(float t){t=Math.Clamp(t,0f,1f);return t*t*(3-2*t);}
+                float open=Smooth(phase/6f), slide=Smooth((phase-4)/8f);
+                using var border=new Pen(Color.FromArgb(220,0,18,24),4.5f){LineJoin=LineJoin.Round};
+                using var halo=new Pen(Color.FromArgb(40,38,250,215),7){LineJoin=LineJoin.Round};
+                using var edge=new Pen(Color.FromArgb(153,255,228),2.4f){LineJoin=LineJoin.Round};
+                using var dim=new Pen(Color.FromArgb(170,98,235,211),1.4f);
+                void Outline(string value,Font type,float cx,float cy,Brush inkBrush){
+                    using var shape=new GraphicsPath(FillMode.Winding);
+                    shape.AddString(value,type.FontFamily,(int)type.Style,type.Size,PointF.Empty,StringFormat.GenericTypographic);
+                    if(shape.PointCount==0)return;
+                    var box=shape.GetBounds();
+                    using var move=new Matrix();move.Translate(cx-box.X-box.Width/2,cy-box.Y-box.Height/2);
+                    shape.Transform(move);
+                    using var outline=new Pen(Color.FromArgb(210,0,18,24),2.3f){LineJoin=LineJoin.Round};
+                    g.DrawPath(outline,shape);g.FillPath(inkBrush,shape);
+                }
+                foreach(int s in new[]{-1,1}){
+                    float k=s*(.08f+.92f*open), h=12+17*open;
+                    var half=new PointF[]{new(k*6,-h),new(k*16,-h),new(k*33,0),new(k*16,h),new(k*6,h)};
+                    g.DrawLines(border,half);g.DrawLines(halo,half);g.DrawLines(edge,half);
+                    if(open>.35f)g.DrawLines(dim,new PointF[]{new(k*15,-h*.72f),new(k*27,0),new(k*15,h*.72f)});
+                }
+                using var ink=new SolidBrush(Color.FromArgb(161,255,227));
+                if(slide>0){
+                    var strip=g.Save();
+                    g.SetClip(new RectangleF(26,-27,w+70,54),CombineMode.Intersect);
+                    g.TranslateTransform(-(end+30)*(1-slide),0);
+                    using var rail=new Pen(Color.FromArgb(115,249,215),1.65f);
+                    var tail=new PointF[]{new(29,20),new(end,20),new(end+7,13),new(end+16,13)};
+                    g.DrawLines(border,tail);g.DrawLines(halo,tail);g.DrawLines(rail,tail);
+                    for(int i=0;i<3;i++)g.DrawLine(dim,end+13+i*6,19,end+18+i*6,13);
+                    g.Restore(strip);
+                    g.DrawLine(edge,38,16,38+24*slide,16);
+                    var mask=g.Save();
+                    g.SetClip(new RectangleF(36,-23,w+22,39),CombineMode.Intersect);
+                    using var text=new SolidBrush(Color.FromArgb(211,255,246));
+                    Outline(action,font,44+w/2-(w+12)*(1-slide),-2,text);
+                    g.Restore(mask);
+                }
+                float gap=26*Smooth((phase-1)/4f);
+                if(gap<=0)return;
+                g.SetClip(new RectangleF(-gap,-24,2*gap,48),CombineMode.Intersect);
+                switch(label.Control){
+                    case QuestPromptGlyph.StickUp: case QuestPromptGlyph.StickDown:
+                        DrawStickDirection(g,ink,0,0,label.Control,label.LeftStick);break;
+                    case QuestPromptGlyph.Helix:
+                        for(int i=-14;i<=14;i+=2){
+                            float a=9*MathF.Sin(i*.21f),b=9*MathF.Sin((i+2)*.21f);
+                            g.DrawLine(edge,a,i,b,i+2);g.DrawLine(edge,-a,i,-b,i+2);
+                            if(i%4==0)g.DrawLine(dim,-a,i,a,i);
+                        }break;
+                    case QuestPromptGlyph.Target:
+                        g.DrawEllipse(edge,-11,-11,22,22);g.FillEllipse(ink,-2,-2,4,4);
+                        foreach(int k in new[]{-1,1}){g.DrawLine(edge,k*7,0,k*16,0);g.DrawLine(edge,0,k*7,0,k*16);}break;
+                    case QuestPromptGlyph.Shield:
+                        g.DrawPolygon(edge,new PointF[]{new(0,-14),new(12,-9),new(10,5),new(0,15),new(-10,5),new(-12,-9)});
+                        g.DrawLine(dim,0,-12,0,12);break;
+                    case QuestPromptGlyph.Punch: DrawPunchGlyph(g,ink,0,0);break;
+                    case QuestPromptGlyph.Headset: DrawHeadsetGlyph(g,ink,0,0);break;
+                    case QuestPromptGlyph.ThumbRest:
+                        g.DrawEllipse(edge,-13,-10,26,20);g.FillEllipse(ink,-4,-4,8,8);break;
+                    default: {
+                        bool hold=label.Control is QuestPromptGlyph.HoldGrip or QuestPromptGlyph.HoldStick;
+                        bool stick=label.Control is QuestPromptGlyph.LeftStickClick or QuestPromptGlyph.HoldStick or QuestPromptGlyph.RightStickClick;
+                        string key=label.Control switch{
+                            QuestPromptGlyph.Grip or QuestPromptGlyph.HoldGrip or QuestPromptGlyph.PropLeft=>"LG",
+                            QuestPromptGlyph.Touch=>"TAP",QuestPromptGlyph.PropRight=>"RG",QuestPromptGlyph.PropEither=>"LG/RG",
+                            QuestPromptGlyph.LeftStickClick or QuestPromptGlyph.HoldStick=>"L",
+                            QuestPromptGlyph.RightStickClick=>"R",QuestPromptGlyph.Trigger=>"RT",
+                            QuestPromptGlyph.LeftTrigger=>"LT", QuestPromptGlyph.Unbound=>"–",
+                            _=>label.Control.ToString()};
+                        using var type=new Font("Bahnschrift",key.Length>2?14:stick?18:key.Length==1?26:23,FontStyle.Bold,GraphicsUnit.Pixel);
+
+                        float cy=hold?-4:0;
+                        if(stick){
+                            g.DrawEllipse(edge,-12,cy-14,24,24);
+                            g.DrawLine(edge,-8,cy+14,8,cy+14);
+                        }
+                        Outline(key,type,0,cy+(stick?-2:0),ink);
+                        if(hold)for(int i=-1;i<=1;i++)g.FillEllipse(ink,i*7-2,stick?16:11,4,4);
+                        break;
+                    }
+                }
+            }finally{g.Restore(saved);}
         }
 
-        private static void DrawPrompt(Graphics graphics, PromptText label)
-        {
-            using var fill = new SolidBrush(PromptTeal);
-            using var ink = new SolidBrush(VrHudTheme.Text);
-            using var font = new Font("Segoe UI", 29, FontStyle.Bold, GraphicsUnit.Pixel);
-            using var shadow = new SolidBrush(Color.FromArgb(165, 0, 10, 15));
-            using var center = new StringFormat { LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap };
-
-            float width = graphics.MeasureString(label.Action, font).Width;
-            float x = PromptBounds.X + (PromptBounds.Width - (63 + 14 + width)) * 0.5f;
-            float y = PromptBounds.Y + PromptBounds.Height * 0.5f;
-            const float r = 32, h = 27.713f;
-            graphics.FillPolygon(fill, new PointF[] {
-                new(x, y), new(x + r * 0.5f, y - h), new(x + r * 1.5f, y - h),
-                new(x + r * 2, y), new(x + r * 1.5f, y + h), new(x + r * 0.5f, y + h)
-            });
-
-            if (label.Control == QuestPromptGlyph.Punch)
-                DrawPunchGlyph(graphics, ink, x + 32, y);
-            else if (label.Control == QuestPromptGlyph.Headset)
-                DrawHeadsetGlyph(graphics, ink, x + 32, y);
-            else if (label.Control == QuestPromptGlyph.ThumbRest)
-            {
-                using var outline = new Pen(VrHudTheme.Text, 2);
-                graphics.DrawEllipse(outline, x + 19, y - 10, 26, 23);
-                graphics.FillEllipse(ink, x + 28, y - 4, 8, 8);
-            }
-            else if (label.Control is QuestPromptGlyph.RightStickClick or
-                QuestPromptGlyph.LeftTrigger or QuestPromptGlyph.A or QuestPromptGlyph.B or
-                QuestPromptGlyph.Y or QuestPromptGlyph.Unbound)
-                DrawControlMonogram(graphics, ink, x + 32, y, label.Control);
-            else if (label.Control is QuestPromptGlyph.StickUp or QuestPromptGlyph.StickDown)
-                DrawStickDirection(graphics, ink, x + 32, y, label.Control, label.LeftStick);
-            else
-            {
-                Image icon = label.Control switch
-                {
-                    QuestPromptGlyph.Grip or QuestPromptGlyph.HoldGrip => GripGlyph,
-                    QuestPromptGlyph.HoldStick or QuestPromptGlyph.LeftStickClick => StickGlyph,
-                    QuestPromptGlyph.X => XGlyph,
-                    _ => TriggerGlyph
-                };
-                bool hold = label.Control is QuestPromptGlyph.HoldStick or QuestPromptGlyph.HoldGrip;
-                graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                graphics.DrawImage(icon, new RectangleF(x + 10, y - (hold ? 25 : 22), 44, 44));
-                if (hold)
-                    for (int i = -1; i <= 1; i++)
-                        graphics.FillEllipse(ink, x + 30.5f + 6 * i, y + 15, 3, 3);
-            }
-
-            RectangleF labelBounds = new(x + 77, y - 31, width + 10, 62);
-            RectangleF shadowBounds = labelBounds;
-            shadowBounds.Offset(1, 1);
-            graphics.DrawString(label.Action, font, shadow, shadowBounds, center);
-            graphics.DrawString(label.Action, font, ink, labelBounds, center);
-        }
-
-        private static void DrawControlMonogram(Graphics graphics, Brush ink, float x, float y, QuestPromptGlyph control)
-        {
-            string text = control switch
-            {
-                QuestPromptGlyph.RightStickClick => "R",
-                QuestPromptGlyph.LeftTrigger => "LT",
-                QuestPromptGlyph.A => "A",
-                QuestPromptGlyph.Y => "Y",
-                QuestPromptGlyph.Unbound => "–",
-                _ => "B"
-            };
-            using var pen = new Pen(ink, 2.5f);
-            using var font = new Font("Bahnschrift", 19, FontStyle.Bold, GraphicsUnit.Pixel);
-            using var centered = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
-            graphics.DrawEllipse(pen, x - 14, y - 14, 28, 28);
-            if (control == QuestPromptGlyph.RightStickClick)
-            {
-                graphics.DrawLine(pen, x, y + 14, x, y + 20);
-                graphics.DrawLine(pen, x - 10, y + 20, x + 10, y + 20);
-            }
-            graphics.DrawString(text, font, ink, new PointF(x, y), centered);
-        }
 
         private static void DrawStickDirection(Graphics graphics, Brush ink, float x, float y, QuestPromptGlyph control, bool leftStick)
         {
@@ -438,6 +548,7 @@ internal static unsafe partial class Program
             return prompt switch
             {
                 CampaignPrompt.Use => new(VrText(language, "Use", "Использовать"), QuestPromptGlyph.Grip),
+                CampaignPrompt.ReleaseSwarmer => new("Release Swarmer", QuestPromptGlyph.Grip),
                 CampaignPrompt.Pickup => new(VrText(language, "Pick up", "Подобрать"), QuestPromptGlyph.Grip),
                 CampaignPrompt.Swap => new(VrText(language, "Swap weapon", "Сменить оружие"), QuestPromptGlyph.Grip),
                 CampaignPrompt.Grab => new(VrText(language, "Grab", "Схватить"), QuestPromptGlyph.Grip),
@@ -455,13 +566,12 @@ internal static unsafe partial class Program
                 CampaignPrompt.OpenGate => new(VrText(language, "Open gate", "Открыть ворота"), QuestPromptGlyph.Grip),
                 CampaignPrompt.OpenVisor => Bound("Open visor", "Включите визор", bindings.Visor),
                 CampaignPrompt.ZoomVisor => new(VrText(language, "Zoom visor", "Приблизьте визор"), QuestPromptGlyph.LeftTrigger),
-                CampaignPrompt.Armor when suitThumbRest => new(VrText(language, "Thumb rest + wave left for Armor", "Броня · касание и взмах влево"), QuestPromptGlyph.ThumbRest),
-                CampaignPrompt.Cloak when suitThumbRest => new(VrText(language, "Thumb rest + wave down-right for Cloak", "Маскировка · касание и взмах вниз-вправо"), QuestPromptGlyph.ThumbRest),
-                CampaignPrompt.SuitModules when suitThumbRest => new(VrText(language, "Thumb rest + lift hand for Modules", "Модули · касание и взмах вверх"), QuestPromptGlyph.ThumbRest),
+                CampaignPrompt.Armor when suitThumbRest => new(VrText(language, "Double-tap left pad for Armor", "Броня · два касания слева"), QuestPromptGlyph.ThumbRest),
+                CampaignPrompt.Cloak when suitThumbRest => new(VrText(language, "Double-tap right pad for Cloak", "Маскировка · два касания справа"), QuestPromptGlyph.ThumbRest),
+                CampaignPrompt.SuitModules => new(VrText(language, "Double-click for Modules", "Модули · двойное нажатие"), QuestPromptGlyph.LeftStickClick),
                 CampaignPrompt.Armor => Bound("Tap for Armor", "Нажмите для брони", bindings.Sprint),
-                CampaignPrompt.Cloak => Bound("Hold, then select Cloak", "Удерживайте и выберите маскировку", bindings.Sprint),
-                CampaignPrompt.SuitModules => Bound("Hold, lift hand, release for Modules", "Модули · удержать, поднять руку, отпустить", bindings.Sprint),
-                CampaignPrompt.Nanovision => new(VrText(language, "Squeeze near your temple", "Сожмите у виска"), QuestPromptGlyph.Grip),
+                CampaignPrompt.Cloak => Bound("Hold for Cloak", "Удерживайте для маскировки", bindings.Sprint),
+                CampaignPrompt.Nanovision => new(VrText(language, "Nanovision at your left temple", "Нанозрение у левого виска"), QuestPromptGlyph.LeftTrigger),
                 CampaignPrompt.Fire => new(VrText(language, "Fire", "Стреляйте"), QuestPromptGlyph.Trigger),
                 CampaignPrompt.EnterVehicle => new(VrText(language, "Enter vehicle", "Сесть в машину"), QuestPromptGlyph.Grip),
                 CampaignPrompt.VehiclePrimary => new(VrText(language, "Fire primary weapon", "Огонь из основного оружия"), QuestPromptGlyph.Trigger),
@@ -476,12 +586,48 @@ internal static unsafe partial class Program
                 CampaignPrompt.LeanOver => new(VrText(language, "Look over cover", "Выгляните из-за укрытия"), QuestPromptGlyph.Headset),
                 CampaignPrompt.LookAt => new(VrText(language, "Look at the target", "Посмотрите на цель"), QuestPromptGlyph.Headset),
                 CampaignPrompt.Special => Bound("Stealth takedown", "Тихое устранение", bindings.FireMode),
+                CampaignPrompt.Revive => new("Restart heart · fist to chest",QuestPromptGlyph.StickUp,rightStickMovement),
+                CampaignPrompt.Advance => new("Pull to crawl",QuestPromptGlyph.StickUp,!rightStickMovement),
+                CampaignPrompt.Inject => new("Inject · left fist to chest",QuestPromptGlyph.A),
+                CampaignPrompt.SceneThrow => new("Throw · swing and release",QuestPromptGlyph.Trigger),
+                CampaignPrompt.Strike => Bound("Strike","Strike",bindings.FireMode),
+                CampaignPrompt.ExitDamaged => new("Exit damaged vehicle",QuestPromptGlyph.X),
+                CampaignPrompt.Steady => new("Steady aim",QuestPromptGlyph.HoldGrip),
+                CampaignPrompt.VisionOff => new("Disable vision at left temple",QuestPromptGlyph.LeftTrigger),
+                CampaignPrompt.CatalystInfo => new("Collect Nano Catalyst",QuestPromptGlyph.Helix),
+                CampaignPrompt.WeakSpot => new("Target Pinger weak point",QuestPromptGlyph.Target),
+                CampaignPrompt.CoverInfo => new("Take cover",QuestPromptGlyph.Shield),
+                CampaignPrompt.PullLeft => new("Grip and pull left",QuestPromptGlyph.PropLeft),
+                CampaignPrompt.PullRight => new("Grip and pull right",QuestPromptGlyph.PropRight),
+                CampaignPrompt.Hang => new("Grab hold",QuestPromptGlyph.PropEither),
+                CampaignPrompt.Haul => new("Pull down to climb",QuestPromptGlyph.PropEither),
+                CampaignPrompt.CrawlForward => new("Pull to crawl",QuestPromptGlyph.PropEither),
+                CampaignPrompt.Doorbell => new("Ring doorbell", QuestPromptGlyph.Touch), CampaignPrompt.Rise => new("Pull to get up",QuestPromptGlyph.PropEither),
                 CampaignPrompt.ReleaseGrab => new(VrText(language, "Release grip to throw", "Отпустите хват для броска"), QuestPromptGlyph.Grip),
                 CampaignPrompt.ThrowObject => new(VrText(language, "Throw object", "Бросьте предмет"), QuestPromptGlyph.Trigger),
                 CampaignPrompt.ReloadCheckpoint => new(VrText(language, "Reload checkpoint", "Загрузите контрольную точку"), QuestPromptGlyph.Grip),
                 _ => default
             };
         }
+
+        public static int PropHint(CampaignPrompt prompt, int hint)
+        {
+            // Bit 16 identifies a specific focused scenery prop for generic Use/Pickup prompts.
+            if (prompt is not (CampaignPrompt.Grab or CampaignPrompt.None) &&
+                !((hint & 16) != 0 && prompt is CampaignPrompt.Pickup or CampaignPrompt.Use)) return 0;
+            int action = hint & ~16;
+            return action is 1 or 2 or 3 or 5 or 6 or 8 ? action : 0;
+        }
+
+        private static PromptText PropLabel(int hint, VrLanguage language) => hint switch
+        {
+            1 => new(VrText(language, "Grab with left hand", "Взять левой рукой"), QuestPromptGlyph.PropLeft),
+            2 => new(VrText(language, "Grab with right hand", "Взять правой рукой"), QuestPromptGlyph.PropRight),
+            3 => new(VrText(language, "Grab with either hand", "Взять любой рукой"), QuestPromptGlyph.PropEither),
+            5 => new(VrText(language, "Take with left hand", "Перехватить левой рукой"), QuestPromptGlyph.PropLeft),
+            6 => new(VrText(language, "Take with right hand", "Перехватить правой рукой"), QuestPromptGlyph.PropRight),
+            _ => throw new ArgumentOutOfRangeException(nameof(hint))
+        };
 
         public static void CheckGripPrompts()
         {
@@ -498,9 +644,22 @@ internal static unsafe partial class Program
                 }
                 if (Label(CampaignPrompt.HoldDoor, language).Control != QuestPromptGlyph.HoldGrip ||
                     Label(CampaignPrompt.ZoomVisor, language).Control != QuestPromptGlyph.LeftTrigger ||
+                    Label(CampaignPrompt.Nanovision, language).Control != QuestPromptGlyph.LeftTrigger ||
                     Label(CampaignPrompt.VehiclePrimary, language).Control != QuestPromptGlyph.Trigger ||
                     Label(CampaignPrompt.VehicleSecondary, language).Control != QuestPromptGlyph.LeftTrigger)
-                    throw new InvalidOperationException($"Hatch and zoom prompt glyphs are wrong in {language}.");
+                    throw new InvalidOperationException($"Incorrect hatch, visor, Nanovision or vehicle prompt in {language}.");
+                if (PropHint(CampaignPrompt.Use, 3) != 0 || PropHint(CampaignPrompt.Pickup, 2) != 0 ||
+                    PropHint(CampaignPrompt.OpenDoor, 19) != 0 || PropHint(CampaignPrompt.Grab, 8) != 8 ||
+                    PropHint(CampaignPrompt.Use, 19) != 3 || PropHint(CampaignPrompt.Pickup, 18) != 2)
+                    throw new InvalidOperationException("Scenery hints must be limited to eligible props.");
+                foreach (int hint in new[]{ 1, 2, 3, 5, 6 })
+                {
+                    var label = PropLabel(hint, language);
+                    if (PropHint(CampaignPrompt.None, hint) != hint || PropHint(CampaignPrompt.Grab, hint) != hint ||
+                        graphics.MeasureString(label.Action, font).Width + 77 > PromptBounds.Width)
+                        throw new InvalidOperationException($"Invalid scenery prompt {hint} in {language}.");
+                    DrawPrompt(graphics, label);
+                }
                 var modules = Label(CampaignPrompt.SuitModules, language);
                 if (modules.Control != QuestPromptGlyph.LeftStickClick ||
                     graphics.MeasureString(modules.Action, font).Width + 77 > PromptBounds.Width)
@@ -508,7 +667,7 @@ internal static unsafe partial class Program
                 foreach (var suitPrompt in new[] { CampaignPrompt.Armor, CampaignPrompt.Cloak, CampaignPrompt.SuitModules })
                 {
                     var touch = Label(suitPrompt, language, suitThumbRest: true);
-                    if (touch.Control != QuestPromptGlyph.ThumbRest ||
+                    if (touch.Control != (suitPrompt == CampaignPrompt.SuitModules ? QuestPromptGlyph.LeftStickClick : QuestPromptGlyph.ThumbRest) ||
                         graphics.MeasureString(touch.Action, font).Width + 77 > PromptBounds.Width)
                         throw new InvalidOperationException($"The {suitPrompt} prompt must fit with its thumb-rest glyph in {language}.");
                 }
@@ -520,7 +679,7 @@ internal static unsafe partial class Program
                     (CampaignPrompt.OpenVisor, QuestPromptGlyph.Y), (CampaignPrompt.CloseVisor, QuestPromptGlyph.Y),
                     (CampaignPrompt.WeaponSetup, QuestPromptGlyph.RightStickClick), (CampaignPrompt.Explosives, QuestPromptGlyph.Unbound),
                     (CampaignPrompt.Padlock, QuestPromptGlyph.B), (CampaignPrompt.Special, QuestPromptGlyph.B),
-                    (CampaignPrompt.SuitModules, QuestPromptGlyph.A), (CampaignPrompt.LeaveGun, QuestPromptGlyph.X),
+                    (CampaignPrompt.SuitModules, QuestPromptGlyph.LeftStickClick), (CampaignPrompt.LeaveGun, QuestPromptGlyph.X),
                     (CampaignPrompt.EnterVehicle, QuestPromptGlyph.Grip)
                 })
                 {
@@ -535,7 +694,7 @@ internal static unsafe partial class Program
             }
         }
 
-        public static Bitmap Draw(CampaignInterfaceFrame frame, VrLanguage language)
+        public static Bitmap Draw(CampaignInterfaceFrame frame, VrLanguage language,int reveal=12)
         {
             var bitmap = new Bitmap(Width, Height, PixelFormat.Format32bppArgb);
             using var graphics = Graphics.FromImage(bitmap);
@@ -581,7 +740,9 @@ internal static unsafe partial class Program
                 graphics.DrawString(frame.Subtitle, font, ink, bounds, format);
             }
             if (frame.Prompt != CampaignPrompt.None)
-                DrawPrompt(graphics, Label(frame.Prompt, language, frame.SuitThumbRest, frame.ButtonBindings, frame.RightStickMovement));
+                DrawHexPrompt(graphics, frame.SceneHint==10 ? new PromptText("Activated",QuestPromptGlyph.Touch) : frame.SceneHint==9 ? new PromptText("Tap or press switch",QuestPromptGlyph.Grip) : frame.SceneHint is 1 or 2 or 3 or 5 or 6
+                    ? PropLabel(frame.SceneHint, language)
+                    : Label(frame.Prompt, language, frame.SuitThumbRest, frame.ButtonBindings, frame.RightStickMovement),reveal);
             return bitmap;
         }
 
@@ -647,11 +808,58 @@ internal static unsafe partial class Program
             string notice = VrText(language, "New objective", "Новое задание");
             using var preview = CampaignInterfaceLayout.Draw(new(CampaignPrompt.DetachGun, 200, notice,
                 new EquipmentStatus(true, 18, 92, 2, true, 67)), language);
-            if (preview.GetPixel(0, 0).A != 0 || preview.GetPixel(200, 500).A != 0 || preview.GetPixel(440, 525).A == 0)
+            // The gap between letters and the open center of the hex are intentionally transparent.
+            int visible=0,clear=0;
+            for(int y=490;y<=558;y++)for(int x=148;x<932;x++){
+                int alpha=preview.GetPixel(x,y).A;
+                if(alpha>160)visible++;
+                if(alpha==0 && x>=485 && x<=595 && y>=508 && y<=539)clear++;
+            }
+            if(preview.GetPixel(0,0).A!=0 || preview.GetPixel(200,500).A!=0 || visible<500 || clear<500)
                 throw new InvalidOperationException("Interface transparency or prompt bounds changed.");
             preview.Save($"{args[1]}-{language}.png", ImageFormat.Png);
         }
         WristHud.CheckPlacement();
+        WristContacts.Check();
+        // Same charge and ammo on every frame. The effect should reach the
+        // readout, but it must never change the 96 energy segments.
+        foreach(var mode in new[]{WristSuitMode.Armor,WristSuitMode.Cloak}){
+            var statusForCheck=new WristStatus(WristFireMode.Auto,mode,false,false);
+            using var still=WristHud.Draw(full,statusForCheck,67);
+            bool upper=false,lower=false;
+            for(int i=1;i<=WristHud.SweepFrames;i++){
+                using var frame=WristHud.Draw(full,statusForCheck,67,shimmer:i);
+                for(int k=0;k<96;k++){
+                    var pos=WristHud.EnergyPixel(k);
+                    if(frame.GetPixel(pos.X,pos.Y)!=still.GetPixel(pos.X,pos.Y))
+                        throw new InvalidDataException("Wrist animation changed the energy ring");
+                }
+                for(int y=100;y<296;y+=4)for(int x=136;x<248;x+=4){
+                    var px=still.GetPixel(x,y);var fx=frame.GetPixel(x,y);
+                    if(y>234 && px.R>245 && px.G>245 && px.B>245 && fx.G<225)
+                        throw new InvalidDataException("Animation covered ammo text");
+                    if(Math.Abs(px.R-fx.R)+Math.Abs(px.G-fx.G)+Math.Abs(px.B-fx.B)>75){
+                        upper|=y<160;lower|=y>236;
+                    }
+                }
+            }
+            if(!upper || !lower)throw new InvalidDataException($"Incomplete {mode} coverage");
+            Console.WriteLine($"{mode} sweep, readout and 96 energy segments passed.");
+        }
+        string home = Environment.GetEnvironmentVariable("C2_WATCH_MAP_TEST");
+        if(home!=null){
+            foreach(var folder in Directory.EnumerateDirectories(Path.Combine(home,"GameCrysis2","Levels"))){
+                string id=Path.GetFileName(folder);
+                if(!Directory.Exists(Path.Combine(folder,"Minimap")))continue;
+                using var map=WristMap.Load(home,id);
+                if(map==null)continue;
+                Console.WriteLine($"Map loaded: {id}");
+                if(id=="BatteryPark"){
+                    using var preview=WristHud.Draw(full,new(WristFireMode.Auto,WristSuitMode.Armor,false,false),100,map:map.Locate(new(612.84f,199f,0,1)));
+                    preview.Save(args[1]+"-park.png",ImageFormat.Png);
+                }
+            }
+        }
         foreach (var example in new[] {
             (new WristStatus(WristFireMode.Auto, WristSuitMode.Armor, false, false), 100f),
             (new WristStatus(WristFireMode.Burst, WristSuitMode.Cloak, false, false), 67f),
@@ -659,11 +867,13 @@ internal static unsafe partial class Program
         })
         {
             using var strip = WristHud.Draw(full, example.Item1, example.Item2);
-            var left = strip.GetPixel(96, 190);
-            var right = strip.GetPixel(591, 190);
-            if (strip.GetPixel(0, 0).A != 0 || left.A != 230 || left.B < 220 ||
-                (example.Item2 < 100 && right.B >= 220))
-                throw new InvalidOperationException("Wrist transparency or hand-to-elbow drain failed.");
+            int active=0;
+            for(int i=0;i<96;i++){
+                var xy=WristHud.EnergyPixel(i);var color=strip.GetPixel(xy.X,xy.Y);
+                if(color.G>145)active++;
+            }
+            if(strip.GetPixel(0,0).A!=0||active!=(int)Math.Ceiling(.96*example.Item2))
+                throw new InvalidOperationException($"Watch transparency or drain failed: {active}");
             strip.Save($"{args[1]}-wrist-{example.Item2}.png", ImageFormat.Png);
         }
         CheckWristEnergyWarning(args[1]);
@@ -698,12 +908,13 @@ internal static unsafe partial class Program
         using var emptyBright = WristHud.Draw(empty, status, 0, 3);
         using var emptyDim = WristHud.Draw(empty, status, 0, 1, VrLanguage.Russian);
         using var restored = WristHud.Draw(recovered, status, 25);
-        Color lowSegment = lowBright.GetPixel(96, 190);
-        Color emptyOn = emptyBright.GetPixel(96, 190);
-        Color emptyOff = emptyDim.GetPixel(96, 190);
-        Color restoredSegment = restored.GetPixel(96, 190);
+        var pt=WristHud.EnergyPixel(0);
+        Color lowSegment = lowBright.GetPixel(pt.X,pt.Y);
+        Color emptyOn = emptyBright.GetPixel(pt.X,pt.Y);
+        Color emptyOff = emptyDim.GetPixel(pt.X,pt.Y);
+        Color restoredSegment = restored.GetPixel(pt.X,pt.Y);
         if (lowSegment.R <= 230 || emptyOn.R >= lowSegment.R || emptyOn.R <= emptyOff.R ||
-            restoredSegment.B <= 220 || !HasWristWarningLabel(emptyBright) || !HasWristWarningLabel(emptyDim) ||
+            restoredSegment.R < 220 || restoredSegment.G < 135 || restoredSegment.B > 140 || !HasWristWarningLabel(emptyBright) || !HasWristWarningLabel(emptyDim) ||
             HasWristWarningLabel(restored) || emptyBright.GetPixel(0, 0).A != 0)
             throw new InvalidOperationException("Wrong wrist warning colors, label, or transparency.");
 
@@ -715,9 +926,9 @@ internal static unsafe partial class Program
 
     private static bool HasWristWarningLabel(Bitmap cuff)
     {
-        for (int y = 124; y < 170; y++)
+        for (int y = 98; y < 124; y++)
         {
-            for (int x = 130; x < 570; x++)
+            for (int x = 90; x < 230; x++)
             {
                 Color pixel = cuff.GetPixel(x, y);
                 if (pixel.A > 128 && pixel.R > 215 && pixel.G < 180) return true;
@@ -810,3 +1021,15 @@ internal static unsafe partial class Program
         return 1;
     }
 }
+
+
+
+// Forearm03
+
+
+
+
+
+
+
+

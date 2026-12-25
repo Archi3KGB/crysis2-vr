@@ -35,6 +35,7 @@ typedef struct _MODULEINFO_LOCAL {
 
 static void SetCwdToGameRoot()
 {
+    if (getenv("C2AA_ROOT")) {SetCurrentDirectoryA(getenv("C2AA_ROOT"));return;}
 	char exePath[MAX_PATH];
 	GetModuleFileNameA(NULL, exePath, MAX_PATH);
 	char* p = strrchr(exePath, '\\'); if (p) *p = 0;   // .../Bin64/launcher64.exe -> .../Bin64
@@ -1184,7 +1185,8 @@ static bool WriteJump(unsigned char* from, const unsigned char* to, size_t len)
 	const LONGLONG delta = (LONGLONG)(to - (from + 5));
 	if (delta > 0x7FFFFFF0 || delta < -0x7FFFFFF0) return false;
 
-	unsigned char buf[16];
+	unsigned char buf[64];
+	if (len > sizeof(buf)) return false;
 	buf[0] = 0xE9;
 	*(LONG*)(buf + 1) = (LONG)delta;
 	for (size_t i = 5; i < len; i++) buf[i] = 0x90;
@@ -4337,7 +4339,9 @@ static const char* HookNtAlloc(void)
 #include "CompactCampaignMenu.h"
 #include "CampaignUpgrades.h"
 #include "CampaignRifle.h"
+#include "CampaignSight124.h"
 #include "CampaignAssetOverrides.h"
+#include "SceneSurfaceLoad.h"
 #include "StereoPresentProbe.h"
 #include "DualCameraRender.h"
 #include "SharedHdrMeter.h"
@@ -7140,7 +7144,12 @@ int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int)
 
 	// Resolve the engine before anything else is set up. The static import used to bind here
 	// too, at process start, so nothing about the load order changes - only the error message.
-	CreateSystemInterfaceFn pCreateSystem = LoadEngine();
+	if (getenv("C2AA_ROOT")){
+        SetCwdToGameRoot();
+        char enginePath[MAX_PATH];
+        if(!GetFullPathNameA("Bin64",MAX_PATH,enginePath,NULL)||!SetDllDirectoryA(enginePath))return 1;
+    }
+    CreateSystemInterfaceFn pCreateSystem = LoadEngine();
 	if (!pCreateSystem) return 0;
 
 	// Before engine init: 15.625 ms -> 1 ms (see the note above timeBeginPeriod).
@@ -7862,8 +7871,15 @@ int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int)
 	// Initialise the game (reusing the system created above) and enter the main loop.
 	if (pGameStartup->Init(startupParams))   // IGameRef converts to non-null on success
 	{
+        if (lpCmdLine && strstr(lpCmdLine, "-vr-rifle-test"))
+        {
+            PrepareCampaignGripShapes((const unsigned char*)gameDll);
+            PrepareScarabDiscardAsset();
+            PrepareNovaMagazine((const unsigned char*)gameDll);
+        }
         if (lpCmdLine && strstr(lpCmdLine, "-vr-local-optic-materials"))
             PrepareLocalCampaignAssets((const unsigned char*)gameDll);
+        if(lpCmdLine && strstr(lpCmdLine,"-vr-scene-props")) LoadScenerySurfaces((const unsigned char*)gameDll);
         StartCampaignPresentation();
 		if (lpCmdLine && strstr(lpCmdLine, "-vr-camera-probe"))
 			StartCameraSetterProbe(strstr(lpCmdLine, "-vr-camera-offset") != NULL, strstr(lpCmdLine, "-vr-live-pose") != NULL, strstr(lpCmdLine, "-vr-frustum-probe") != NULL, strstr(lpCmdLine, "-vr-campaign-cull-probe") != NULL);
@@ -7879,13 +7895,13 @@ int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int)
 			StartCompactCampaignMenu();
 			StartCampaignUpgrades();
 		}
-		if (lpCmdLine && strstr(lpCmdLine, "-vr-rifle-test")) StartCampaignRifle();
+		if (lpCmdLine && strstr(lpCmdLine, "-vr-rifle-test")) {StartCampaignRifle();sight124::start();}
 		if (lpCmdLine && strstr(lpCmdLine, "-vr-stereo-decals")) StartForwardStereoDecals();
         StartRenderExperiment(pSystem, lpCmdLine && strstr(lpCmdLine, "-vr-dual-camera"),
             lpCmdLine && strstr(lpCmdLine, "-vr-benchmark-frames"));
 		StartSharedHdrMeter();
 		pGameStartup->Run(NULL);
-		StopSharedHdrMeter();
+		StopSharedHdrMeter(); AAStop();
         StopRenderExperiment();
 		StopForwardStereoDecals();
 		StopCampaignRifle();
@@ -7894,10 +7910,12 @@ int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR lpCmdLine, int)
 		StopQuestMovement();
 		StopStereoPresentProbe();
 		StopRendererEyeProbe();
+        sight124::stop();
 		StopCameraSetterProbe();
         StopCampaignPresentation();
 	}
 	pGameStartup->Shutdown();
+    ReleaseCampaignSidePanel();
 	if (timerRaised && g_timeEndPeriod) g_timeEndPeriod(1);   // hand the quantum back to the system
 	return 0;
 }

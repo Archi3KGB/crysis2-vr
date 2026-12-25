@@ -26,7 +26,7 @@ internal static unsafe partial class Program
         public bool ConfirmationBlocksInput(long now) => ConfirmationElapsed(now) is >= 0 and < InputGraceMilliseconds;
 
         public uint Update(bool active, bool pressed, long now, Vector3? hand, Pose? head,
-            bool menuOpen, bool upgradesOpen, bool allowArmorTap = true)
+            bool menuOpen, bool upgradesOpen, bool allowArmorTap = true, long holdMs = HoldMilliseconds)
         {
             if (!active || (menuOpen && !upgradesOpen)) { this = default; return 0; }
             if (Confirmed && (pressed || now >= confirmationUntil || menuOpen))
@@ -61,7 +61,7 @@ internal static unsafe partial class Program
             }
 
             long elapsed = now - pressedAt;
-            if (pressed && Held && canSelect && elapsed >= HoldMilliseconds)
+            if (pressed && Held && canSelect && elapsed >= holdMs)
             {
                 PanelRotation = menuRotation;
                 var movement = hand.Value - origin;
@@ -75,7 +75,7 @@ internal static unsafe partial class Program
                 {
                     if (upgradesOpen) Emit(SuitChoice.Upgrades, now);
                 }
-                else if (!menuOpen && elapsed < HoldMilliseconds && allowArmorTap) Emit(SuitChoice.Armor, now);
+                else if (!menuOpen && elapsed < holdMs && allowArmorTap) Emit(SuitChoice.Armor, now);
                 else if (!menuOpen && canSelect) Emit(Choice, now);
                 Held = false;
                 if (!menuOpen && PanelRotation.HasValue && Choice is SuitChoice.Armor or SuitChoice.Cloak)
@@ -104,15 +104,17 @@ internal static unsafe partial class Program
 
         private void Emit(SuitChoice selection, long now)
         {
-            pulse = selection switch
+            pulse = Mask(selection);
+            pulseUntil = now + 100;
+            if (pulse != 0) Console.WriteLine($"Quest suit action: {selection} (0x{pulse:X4}).");
+        }
+
+        public static uint Mask(SuitChoice selection) => selection switch
             {
                 SuitChoice.Armor => 0x0100, // XInput left bumper
                 SuitChoice.Cloak => 0x0200, // XInput right bumper
                 SuitChoice.Upgrades => 0x0020, // XInput back
                 _ => 0
             };
-            pulseUntil = now + 100;
-            if (pulse != 0) Console.WriteLine($"Quest suit action: {selection} (0x{pulse:X4}).");
-        }
     }
 }

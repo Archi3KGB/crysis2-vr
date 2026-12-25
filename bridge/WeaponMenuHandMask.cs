@@ -22,16 +22,16 @@ internal static unsafe partial class Program
             {
                 Region mask = i == 0 ? leftMask : rightMask;
                 VrQuadTexture texture = menuTexture;
-                if (mask != null)
+                if (!nativePimax && mask != null)
                 {
                     texture = maskedMenu[i] ??= new VrQuadTexture(instance, session, context, Width, Height);
                     maskWork ??= new Bitmap(Width, Height, PixelFormat.Format32bppArgb);
                     PaintMaskedArt(weaponArt, maskWork, mask);
                     texture.UploadFormattedBitmap(maskWork);
                 }
-                foreach (var section in Sections)
+                for(int card=0;card<sectionCount;card++)
                 {
-                    layers[count] = PlaceSection(space, section, texture);
+                    layers[count] = nativePimax ? PlaceTile(space,card,i,mask) : PlaceSection(space, sections[card], texture);
                     layers[count++].Eye = i + 1;
                 }
                 if (pointer is not MenuHit hit) continue;

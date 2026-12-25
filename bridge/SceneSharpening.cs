@@ -4,6 +4,9 @@ using System.Text;
 
 internal sealed unsafe class SceneSharpening : IDisposable
 {
+    // At most six immutable shader variants, shared across resolution changes.
+    // The bytecode has no references to a device, resource or swapchain.
+    private static readonly Dictionary<string, byte[]> variants = new();
     private readonly nint context;
     private readonly uint width, height;
     private nint inputView, outputView, filteredTexture, shader, lensParameters;
@@ -11,6 +14,9 @@ internal sealed unsafe class SceneSharpening : IDisposable
     private const string Hlsl = @"
 Texture2D<float4> Scene : register(t0);
 RWTexture2D<float4> Filtered : register(u0);
+#ifndef SCOPE_LENS
+cbuffer FilterSettings : register(b0) { float4 Settings; };
+#endif
 #ifdef SCOPE_LENS
 cbuffer LensParameters : register(b0)
 {
@@ -27,6 +33,12 @@ float3 ReadCrop(float2 pixel)
 }
 #endif
 
+float3 VisorRead(float2 q,float2 lo,float2 hi) {
+    q=clamp(q,lo,hi);
+    int2 a=int2(q),b=min(a+1,int2(hi)); float2 f=frac(q);
+    return lerp(lerp(Scene.Load(int3(a,0)).rgb,Scene.Load(int3(b.x,a.y,0)).rgb,f.x),
+                lerp(Scene.Load(int3(a.x,b.y,0)).rgb,Scene.Load(int3(b,0)).rgb,f.x),f.y);
+}
 float3 DisplayColor(float3 color)
 {
 #ifdef LINEAR_CAPTURE
@@ -71,6 +83,27 @@ void main(uint3 id : SV_DispatchThreadID)
     int start = p.x < eyeWidth ? 0 : eyeWidth;
     int end = start + eyeWidth - 1;
     float4 center = Scene.Load(int3(p, 0));
+    // Stereo pair has two independent horizontal tiles. Never read the seam.
+    if (Settings.z > 0.0) {
+        float t=Settings.w;
+        float2 dims=float2(eyeWidth,height);
+        float2 uv=(float2(p.x-start,p.y)+0.5)/dims;
+        float2 d=uv*2-1;
+        float r=length(d);
+        float edge=smoothstep(.18,1.24,r);
+        float wave=sin(12*r-5*t);
+        float ping=pow(saturate(.5+.5*cos(3.2*t)),3);
+        float2 q=float2(p)+Settings.z*edge*dims*(.006*d*wave+.0025*float2(sin(21*uv.y+5*t),cos(14*uv.x-4*t)))*(.5+ping);
+        float2 shift=d*edge*(.0018+.003*ping)*dims*Settings.z;
+        float2 lo=float2(start,0),hi=float2(end,height-1);
+        float3 tint=DisplayColor(float3(VisorRead(q+shift,lo,hi).r,VisorRead(q,lo,hi).g,VisorRead(q-shift,lo,hi).b));
+        float l=dot(tint,float3(.2126,.7152,.0722));
+        float3 cool=lerp(tint,l.xxx,.66)*float3(.74,.86,1.13)+float3(.025,.046,.104);
+        cool*=1-edge*(.20+.07*ping);
+        Filtered[id.xy]=float4(saturate(lerp(tint,cool,Settings.z)),center.a);
+        return;
+    }
+
     center.rgb = DisplayColor(center.rgb);
     float3 left   = DisplayColor(Scene.Load(int3(max(start, p.x - 1), p.y, 0)).rgb);
     float3 right  = DisplayColor(Scene.Load(int3(min(end, p.x + 1), p.y, 0)).rgb);
@@ -81,7 +114,10 @@ void main(uint3 id : SV_DispatchThreadID)
     float3 high = max(center.rgb, max(max(left, right), max(top, bottom)));
     float3 span = high - low;
     float contrast = max(span.r, max(span.g, span.b));
-    float strength = 0.42 * smoothstep(0.016, 0.050, contrast) *
+    // Restore low-contrast detail in reconstructed HDR scenes without lifting
+    // black levels or sharpening the menu, scope and native paths.
+    float strength = Settings.x * lerp(.42,.82,Settings.y) *
+                     smoothstep(lerp(.016,.006,Settings.y),lerp(.050,.032,Settings.y),contrast) *
                      (1.0 - 0.82 * smoothstep(0.15, 0.65, contrast));
     float3 detail = center.rgb - 0.25 * (left + right + top + bottom);
     float3 correction = clamp(detail * strength, -0.0314, 0.0314);
@@ -118,20 +154,30 @@ void main(uint3 id : SV_DispatchThreadID)
         {
             var prefix = scopeLens ? "#define SCOPE_LENS 1\n" : linearCapture ? "#define LINEAR_CAPTURE 1\n" : "";
             if (blackScopeBorder) prefix += "#define BLACK_SCOPE_BORDER 1\n";
-            byte[] text = Encoding.ASCII.GetBytes(prefix + Hlsl);
-            fixed (byte* bytes = text)
+            byte[] bytecode;
+            lock (variants)
             {
-                int status = D3DCompile(bytes, (nuint)text.Length, 0, 0, 0, "main", "cs_5_0", 0x8000, 0,
-                    out code, out errors);
-                if (status < 0)
+                if (!variants.TryGetValue(prefix, out bytecode))
                 {
-                    string detail = errors == 0 ? "" : Marshal.PtrToStringAnsi((nint)BlobData(errors));
-                    throw new COMException($"Scene sharpening shader compilation failed. {detail}", status);
+                    byte[] text = Encoding.ASCII.GetBytes(prefix + Hlsl);
+                    fixed (byte* bytes = text)
+                    {
+                        int status = D3DCompile(bytes, (nuint)text.Length, 0, 0, 0, "main", "cs_5_0", 0x8000, 0,
+                            out code, out errors);
+                        if (status < 0)
+                        {
+                            string detail = errors == 0 ? "" : Marshal.PtrToStringAnsi((nint)BlobData(errors));
+                            throw new COMException($"Scene sharpening shader compilation failed. {detail}", status);
+                        }
+                    }
+                    var size = (delegate* unmanaged<nint, nuint>)(*(nint**)code)[4];
+                    bytecode = new ReadOnlySpan<byte>(BlobData(code), checked((int)size(code))).ToArray();
+                    variants.Add(prefix,bytecode);
                 }
             }
-            var size = (delegate* unmanaged<nint, nuint>)(*(nint**)code)[4];
             var createShader = (delegate* unmanaged<nint, void*, nuint, nint, out nint, int>)methods[18];
-            Marshal.ThrowExceptionForHR(createShader(device, BlobData(code), size(code), 0, out shader));
+            fixed (byte* bytes = bytecode)
+                Marshal.ThrowExceptionForHR(createShader(device, bytes, (nuint)bytecode.Length, 0, out shader));
 
             var createReadView = (delegate* unmanaged<nint, nint, nint, out nint, int>)methods[7];
             Marshal.ThrowExceptionForHR(createReadView(device, sourceTexture, 0, out inputView));
@@ -145,7 +191,7 @@ void main(uint3 id : SV_DispatchThreadID)
             Marshal.ThrowExceptionForHR(createTexture(device, &desc, 0, out filteredTexture));
             var createWriteView = (delegate* unmanaged<nint, nint, nint, out nint, int>)methods[8];
             Marshal.ThrowExceptionForHR(createWriteView(device, filteredTexture, 0, out outputView));
-            if (scopeLens)
+            isScope = scopeLens;
             {
                 var buffer = new BufferDescription { ByteWidth = 16, BindFlags = 0x4 };
                 var createBuffer = (delegate* unmanaged<nint, BufferDescription*, nint, out nint, int>)methods[3];
@@ -168,7 +214,15 @@ void main(uint3 id : SV_DispatchThreadID)
 
     public nint FilteredResource => filteredTexture;
 
-    public void CopySharpened(nint destination, Vector4 crop = default)
+    private readonly bool isScope;
+    private int previousStrength = -1;
+    private bool previousTemporal,wasVisor;
+    public nint VisorOutput => filteredTexture;
+    public void CopyOutput(nint image){
+        var copy = (delegate* unmanaged<nint,nint,nint,void>)(*(nint**)context)[47];
+        copy(context,image,filteredTexture);
+    }
+    public void CopySharpened(nint destination, Vector4 crop = default, int strength = 100, bool temporal = false,float visor=-1f)
     {
         var methods = *(nint**)context;
         var setRead = (delegate* unmanaged<nint, uint, uint, nint*, void>)methods[67];
@@ -181,7 +235,15 @@ void main(uint3 id : SV_DispatchThreadID)
         if (lensParameters != 0)
         {
             var update = (delegate* unmanaged<nint, nint, uint, nint, void*, uint, uint, void>)methods[48];
-            update(context, lensParameters, 0, 0, &crop, 0, 0);
+            if (isScope || visor>=0 || wasVisor || previousStrength != strength || previousTemporal != temporal)
+            {
+                wasVisor=visor>=0;
+                float blend=wasVisor?Math.Clamp(Math.Min(visor/.48f,(11.9f-visor)/1.6f),0f,1f):0f;
+                if (!isScope) crop = new Vector4(strength / 100f,temporal?1:0,blend,Math.Max(0,visor));
+                previousTemporal=temporal;
+                update(context, lensParameters, 0, 0, &crop, 0, 0);
+                previousStrength = strength;
+            }
             nint parameters = lensParameters;
             setConstants(context, 0, 1, &parameters);
         }
@@ -193,7 +255,7 @@ void main(uint3 id : SV_DispatchThreadID)
         if (lensParameters != 0) setConstants(context, 0, 1, &empty);
         setRead(context, 0, 1, &empty);
         setWrite(context, 0, 1, &empty, null);
-        copy(context, destination, filteredTexture);
+        if(destination!=0)copy(context, destination, filteredTexture);
     }
 
     public void Dispose()

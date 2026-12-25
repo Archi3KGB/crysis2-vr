@@ -2,11 +2,43 @@ using System.Numerics;
 
 internal static unsafe partial class Program
 {
-    private struct CampaignLeftGrip
+    // Only a new index-trigger press at the temple can toggle vision. Moving
+    // an already held trigger into this pose cannot repurpose its original click.
+    private struct CampaignVisionTrigger
     {
         public const uint Nanovision = 0x0002;
+        private MenuTriggerLatch edge;
+        private long until;
+
+        public uint Update(ButtonState trigger, Pose? head, Pose? hand, bool enabled, long now)
+        {
+            if (!enabled || trigger.Active == 0 || head is not Pose eyes || hand is not Pose controller)
+            {
+                this = default;
+                return 0;
+            }
+            if (edge.TryPress(true, trigger.Pressed != 0) && CampaignLeftGrip.IsAtTemple(eyes, controller))
+            {
+                until = now + 100;
+                Console.WriteLine("Quest left trigger sent Nanovision input.");
+            }
+            return now < until ? Nanovision : 0;
+        }
+    }
+
+    private struct CampaignLeftGrip
+    {
         public const uint ThrowGrenade = 0x80000;
         private bool ready, consumesGrip, holdingGrenade;
+        private PauseCarry resume;
+        public bool PendingResume => resume.Pending;
+        public bool ShowingRelease => resume.Showing;
+
+        public void PauseHand(bool preserve)
+        {
+            if (preserve && holdingGrenade) { pulseUntil = 0; resume.Suspend(); }
+            else this = default;
+        }
         private uint pulse;
         private long pulseUntil;
 
@@ -15,8 +47,18 @@ internal static unsafe partial class Program
         public uint Buttons(long now) => now < pulseUntil ? pulse : 0;
 
         public void Update(ButtonState grip, Pose? head, Pose? hand, bool enabled, bool supporting, long now,
-            bool grenadesAvailable = true, Quaternion? bodyHeading = null, VrFitProfile fit = null)
+            bool grenadesAvailable = true, Quaternion? bodyHeading = null, VrFitProfile fit = null,
+            bool renderable = true)
         {
+            if (resume.Pending)
+            {
+                var step = resume.Poll(renderable && enabled && grip.Active != 0 && head.HasValue &&
+                    hand.HasValue && grenadesAvailable, grip.Pressed != 0, now);
+                if (step is CarryStep.Wait or CarryStep.Show) return;
+                // Opening a menu must never queue a gameplay action. The belt
+                // prop returns to inventory if the hand was opened in the menu.
+                if (step != CarryStep.Keep) { this = default; return; }
+            }
             if (!enabled || grip.Active == 0 || head is not Pose hmd || hand is not Pose controller)
             {
                 ready = holdingGrenade = consumesGrip = false;
@@ -36,13 +78,7 @@ internal static unsafe partial class Program
                 if (supporting) return;
                 var headHeading = new Quaternion(hmd.Qx, hmd.Qy, hmd.Qz, hmd.Qw);
                 Vector3 offset = LevelOffset(hmd, controller, headHeading);
-                if (offset.X is >= -0.32f and <= -0.10f && MathF.Abs(offset.Z) <= 0.14f &&
-                    offset.Y is >= -0.09f and <= 0.16f)
-                {
-                    consumesGrip = true;
-                    Emit(Nanovision, now);
-                }
-                else if (grenadesAvailable)
+                if (grenadesAvailable)
                 {
                     Vector3 hip = bodyHeading is Quaternion body ? LevelOffset(hmd, controller, body) : offset;
                     float drop = BeltDrop(fit);
@@ -57,6 +93,21 @@ internal static unsafe partial class Program
             }
         }
 
+        public static bool IsAtTemple(Pose head, Pose hand) =>
+            IsTempleOffset(LevelOffset(head, hand, new Quaternion(head.Qx, head.Qy, head.Qz, head.Qw)));
+
+        private static bool IsTempleOffset(Vector3 offset) =>
+            offset.X is >= -0.32f and <= -0.10f && MathF.Abs(offset.Z) <= 0.14f &&
+            offset.Y is >= -0.09f and <= 0.16f;
+
+        public static Vector3 GrenadePosition(Pose head, Quaternion heading, VrFitProfile fit)
+        {
+            Vector3 center = BeltCenter(BeltDrop(fit));
+            Vector3 right = LevelInventoryRight(heading);
+            return ReloadPosition(head) + right * center.X + Vector3.UnitY * center.Y +
+                Vector3.Cross(Vector3.UnitY, right) * center.Z;
+        }
+
         private static float BeltDrop(VrFitProfile fit)
         {
             if (fit?.Seated == true) return 0.54f;
@@ -65,10 +116,12 @@ internal static unsafe partial class Program
                 : 0.66f;
         }
 
+        private static Vector3 BeltCenter(float drop) => new(-0.27f, -drop, 0.03f);
+
         private static bool InBeltReach(Vector3 offset, float drop)
         {
             if (offset.X > -0.085f) return false;
-            var distance = (offset - new Vector3(-0.27f, -drop, 0.03f)) / new Vector3(0.24f, 0.22f, 0.28f);
+            var distance = (offset - BeltCenter(drop)) / new Vector3(0.24f, 0.22f, 0.28f);
             return distance.LengthSquared() <= 1f;
         }
 
@@ -87,8 +140,7 @@ internal static unsafe partial class Program
         {
             pulse = action;
             pulseUntil = now + 100;
-            Console.WriteLine(action == Nanovision ? "Quest left grip sent Nanovision input." :
-                "Quest released a grenade from the belt.");
+            Console.WriteLine("Quest released a grenade from the belt.");
         }
     }
 
@@ -183,10 +235,24 @@ internal static unsafe partial class Program
         CampaignLeftGrip grip = default;
         grip.Update(open, head, temple, true, false, 100);
         grip.Update(closed, head, temple, true, false, 120);
-        if (!grip.ConsumesGrip || grip.Buttons(120) != CampaignLeftGrip.Nanovision)
-            throw new InvalidOperationException("A free grip at the temple did not toggle Nanovision.");
-        grip.Update(closed, head, temple, true, false, 250);
-        if (grip.Buttons(250) != 0) throw new InvalidOperationException("A held grip repeated Nanovision.");
+        if (grip.ConsumesGrip || grip.Buttons(120) != 0)
+            throw new InvalidOperationException("Grip at the temple must never toggle Nanovision.");
+        CampaignVisionTrigger vision = default;
+        if (vision.Update(open, head, temple, true, 100) != 0 ||
+            vision.Update(closed, head, temple, true, 120) != CampaignVisionTrigger.Nanovision ||
+            vision.Update(closed, head, temple, true, 250) != 0 ||
+            vision.Update(open, head, forward, true, 260) != 0 ||
+            vision.Update(closed, head, forward, true, 280) != 0 ||
+            vision.Update(closed, head, temple, true, 300) != 0 ||
+            vision.Update(open, head, temple, true, 310) != 0 ||
+            vision.Update(closed, head, temple, false, 350) != 0 ||
+            vision.Update(closed, head, temple, true, 360) != 0 ||
+            vision.Update(open, head, temple, true, 390) != 0 ||
+            vision.Update(closed, head, null, true, 405) != 0 ||
+            vision.Update(closed, head, temple, true, 440) != 0 ||
+            vision.Update(open, head, temple, true, 470) != 0 ||
+            vision.Update(closed, head, temple, true, 490) != CampaignVisionTrigger.Nanovision)
+            throw new InvalidOperationException("Nanovision requires one fresh Left Trigger press at the temple.");
         grip.Update(open, head, belt, true, false, 280);
         grip.Update(closed, head, belt, true, false, 300);
         grip.Update(closed, head, forward, true, false, 475);
@@ -268,6 +334,6 @@ internal static unsafe partial class Program
         if (!punch.Update(head, hand, true, 1080)) throw new InvalidOperationException("Retracting the fist did not rearm melee.");
         hand.Z -= 0.045f;
         if (punch.Update(head, hand, false, 1100)) throw new InvalidOperationException("An open hand triggered melee.");
-        Console.WriteLine("Temple grip, stocked and empty belt with a rifle equipped, interaction, tracking-loss cancellation, and fist motion passed.");
+        Console.WriteLine("Temple trigger, stocked and empty belt with a rifle equipped, interaction, tracking-loss cancellation, and fist motion passed.");
     }
 }

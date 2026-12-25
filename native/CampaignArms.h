@@ -60,7 +60,7 @@ static const ArmVector g_wristToPalm[] =
 };
 
 // A 10-degree lift around the controller's local +X (palm normal) fits a relaxed Quest grip.
-static const ArmRotation g_freeLeftWristPitch(ArmVector(0.0871557f,0,0), 0.9961947f);
+static const ArmRotation g_freeWristPitch(ArmVector(0.0871557f,0,0), 0.9961947f);
 
 static ArmRotation NormalizeArmRotation(const ArmRotation& q)
 {
@@ -338,10 +338,18 @@ static bool DrawCampaignGrabCharacter(void* character, const float* const* param
     return true;
 }
 
+static bool DrawManualReloadCharacter(void* character, const float* const* params, const float* offset, void* drawn);
+
+static bool DrawHeldInventorySkin(void* character, const float* const* params, void* drawn);
+static bool DrawRightCostumeArt(void* character, const float* const* params, void* drawn);
+
 static void DrawScaledCampaignCharacter(void* character, const float* const* params, const float* offset, void* drawn)
 {
     const float scale = offset ? offset[7] : 1.0f;
+    if (DrawRightCostumeArt(character, params, drawn)) return;
     if (DrawCampaignGrabCharacter(character, params, offset, drawn)) return;
+    if (DrawManualReloadCharacter(character, params, offset, drawn)) return;
+    if (DrawHeldInventorySkin(character, params, drawn)) return;
     if (character != InterlockedCompareExchangePointer(&g_armRenderCharacter, NULL, NULL) ||
         !params || !*params)
     {
@@ -416,18 +424,48 @@ struct ArmFinger
     ArmJoint open, stockGrip;
     ArmVector curlAxis;
     ArmVector restOffset;
-    ArmRotation rest, fist, point;
+    ArmRotation rest, relaxedRest, fist, point;
+    ArmRotation magazineThumb, grenadeThumb, pinch;
 };
+#include "CampaignFingerContact.h"
+
+static bool NovaReloadModelAvailable()
+{
+    return g_campaignNovaGripBounds.Valid();
+}
+
+static void CenterNovaMagazine(float* world)
+{
+    const ArmVector center = (g_campaignNovaGripBounds.low + g_campaignNovaGripBounds.high) * 0.5f;
+    for (int row = 0; row < 12; row += 4)
+        world[row + 3] -= world[row] * center.x + world[row + 1] * center.y + world[row + 2] * center.z;
+}
+
+static bool CampaignHeldGripContact(const float* base, const ArmVector& palm, bool magazine, bool grenade,
+    CampaignGripContact& contact);
+
+static void CampaignHeldMagazineMatrix(const float* base, const ArmVector& solvedPalm, float (&world)[12], bool nova)
+{
+    const ArmVector trackedPalm = ArmWorldPoint(base,
+        ArmVector(g_riflePose.hands[11], g_riflePose.hands[12], g_riflePose.hands[13]));
+    const ArmVector correction = solvedPalm - trackedPalm;
+    memcpy(world, base, sizeof(world));
+    ApplyRendererEye(world, g_riflePose.inventoryPropTransforms[2]);
+    if (nova) CenterNovaMagazine(world);
+    world[3] += correction.x;
+    world[7] += correction.y;
+    world[11] += correction.z;
+}
 static void* g_fingerEntity;
 static void* g_fingerSkeleton;
 static ArmFinger g_fingers[2][5][3];
-static struct LeftPalmBone
+static struct CampaignPalmBone
 {
     short id;
     ArmJoint free, original;
     bool overridden;
-} g_leftPalm[5];
-static ArmVector g_leftRingPadTuck;
+} g_palmBones[2][5];
+static ArmVector g_ringPadTuck[2];
 static const ArmVector g_leftThumbAxis[] = {
     ArmVector(0.0f, -0.08504f, 0.99638f),
     ArmVector(0.0f, -0.94664f, -0.32229f),
@@ -436,18 +474,40 @@ static const ArmVector g_leftThumbAxis[] = {
 
 static ArmRotation BlendFingerRotation(const ArmRotation& from, const ArmRotation& to, float amount);
 
+static void FitHeldDigit(ArmFinger* digit, ArmRotation parent, const ArmVector& forward,
+    const ArmVector& across, const ArmVector& palm, const ArmVector (&directions)[3],
+    ArmRotation ArmFinger::* pose)
+{
+    for (int segment = 0; segment < 3; ++segment)
+    {
+        ArmFinger& joint = digit[segment];
+        const ArmVector bone = segment < 2 ? digit[segment + 1].open.point : ArmVector(1,0,0);
+        const ArmVector& direction = directions[segment];
+        const ArmVector target = forward * direction.x + across * direction.y + palm * direction.z;
+        const ArmRotation rest = parent * joint.rest;
+        const ArmRotation fitted = NormalizeArmRotation(ArmDirectionChange(rest.Rotate(bone), target) * rest);
+        joint.*pose = NormalizeArmRotation(parent.Inverse() * fitted);
+        parent = fitted;
+    }
+}
+
+#include "CampaignFreeHand.h"
+
 static void CacheCampaignFingers(void* entity, void* skeleton)
 {
     if (g_fingerEntity == entity && g_fingerSkeleton == skeleton) return;
     const ULONG_PTR* table = *(const ULONG_PTR**)skeleton;
     const ArmGetJoint bind = (ArmGetJoint)table[11];
     const ArmParentId parentId = (ArmParentId)table[4];
-    for (int finger = 0; finger < 5; ++finger)
+    for (int side = 0; side < 2; ++side)
     {
-        g_leftPalm[finger].id = -1;
-        g_leftPalm[finger].overridden = false;
+        for (int finger = 0; finger < 5; ++finger)
+        {
+            g_palmBones[side][finger].id = -1;
+            g_palmBones[side][finger].overridden = false;
+        }
+        g_ringPadTuck[side] = ArmVector();
     }
-    g_leftRingPadTuck = ArmVector();
     for (int side = 0; side < 2; ++side)
         for (int finger = 0; finger < 5; ++finger)
             for (int segment = 0; segment < 3; ++segment)
@@ -462,8 +522,8 @@ static void CacheCampaignFingers(void* entity, void* skeleton)
                 if (joint.id < 0) continue;
                 joint.stockGrip = *((ArmGetJoint)table[9])(skeleton, joint.id);
                 joint.open = *((ArmGetJoint)table[10])(skeleton, joint.id);
-                if (side == 0) joint.open.point = joint.stockGrip.point;
-                joint.rest = joint.fist = joint.point = joint.open.rotation;
+                joint.relaxedRest = joint.rest = joint.fist = joint.point = joint.open.rotation;
+                joint.magazineThumb = joint.grenadeThumb = joint.pinch = joint.open.rotation;
                 const float norm = joint.open.rotation.axis.Dot(joint.open.rotation.axis) +
                     joint.open.rotation.w*joint.open.rotation.w;
                 if (!(norm > 0.98f && norm < 1.02f)) joint.id = -1;
@@ -489,36 +549,40 @@ static void CacheCampaignFingers(void* entity, void* skeleton)
         const ArmVector across = width * (1.0f / width.Length());
         const ArmVector palm = palmNormal * (mirror / palmNormal.Length());
         const ArmVector forward = across.Cross(palm) * mirror;
-        if (side == 1)
-        {
-            const ArmRotation wrist = g_campaignArms.bindPose[1][2].rotation.Inverse();
-            g_leftRingPadTuck = wrist.Rotate(palm * 0.004f - forward * 0.007f);
-        }
+        const ArmRotation wristInverse = g_campaignArms.bindPose[side][2].rotation.Inverse();
+        g_ringPadTuck[side] = wristInverse.Rotate(palm * 0.004f - forward * 0.007f);
         // A relaxed open palm with a little more flex on the ulnar side.
         static const float restBend[5][3] = {
             {0.25f, 0.20f, 0.12f}, {0.05f, 0.10f, 0.16f}, {0.10f, 0.22f, 0.34f},
             {0.15f, 0.29f, 0.43f}, {0.17f, 0.32f, 0.48f}
         };
+        // Unloaded fingers form a cascade toward the little finger. These are
+        // absolute palmward slopes (proximal, middle, distal), not joint angles.
+        // Keep the original rest as the reference for every fitted contact pose.
+        static const float relaxedSlope[4][3] = {
+            {0.13f, 0.295f, 0.42f}, {0.17f, 0.395f, 0.58f},
+            {0.20f, 0.485f, 0.70f}, {0.24f, 0.585f, 0.83f}
+        };
         static const float restSpread[5][3] = {
             {0.57f, 0.35f, 0.12f}, {0.09f, 0.06f, -0.02f}, {0.01f, 0.01f, 0.00f},
             {0.075f, 0.05f, 0.025f}, {0.25f, 0.16f, 0.10f}
         };
-        // Fan the resting left fingers around the middle of the palm. These
+        // Fan the resting fingers around the middle of the palm. These
         // adjustments belong to the relaxed pose and fade with each finger's curl.
-        static const float leftRestFan[] = {0.0f, 0.085f, 0.025f, -0.030f, -0.095f};
-        static const float leftRestFlex[] = {0.060f, 0.085f, 0.110f};
+        static const float restFan[] = {0.0f, 0.085f, 0.025f, -0.030f, -0.095f};
+        static const float restFlex[] = {0.060f, 0.085f, 0.110f};
         for (int finger = 0; finger < 5; ++finger)
         {
             ArmFinger* digit = digits[finger];
             if (digit[0].id < 0 || digit[1].id < 0 || digit[2].id < 0) continue;
             ArmRotation parent = bind(skeleton, digit[0].id)->rotation * digit[0].open.rotation.Inverse();
             ArmRotation pointingParent = parent;
-            ArmRotation restingParent = parent;
+            ArmRotation restingParent = parent, relaxedParent = parent;
             const ArmRotation rootParent = parent;
-            if (side == 1 && finger != 0)
+            if (finger != 0)
             {
                 const short metacarpal = parentId(skeleton, digit[0].id);
-                const int wrist = g_campaignArms.joints[1][2];
+                const int wrist = g_campaignArms.joints[side][2];
                 if (metacarpal >= 0 && parentId(skeleton, metacarpal) == wrist)
                 {
                     // Wrist-local fits from the settled tracked hand. The stock animation
@@ -529,12 +593,13 @@ static void CacheCampaignFingers(void* entity, void* skeleton)
                         ArmRotation(ArmVector(0.01127f,-0.03236f,-0.19429f),0.98034f),
                         ArmRotation(ArmVector(0.02193f,-0.04455f,-0.17334f),0.98361f)
                     };
-                    LeftPalmBone& bone = g_leftPalm[finger];
+                    CampaignPalmBone& bone = g_palmBones[side][finger];
                     bone.id = metacarpal;
                     bone.free = bind(skeleton, wrist)->Inverse() * *bind(skeleton, metacarpal);
-                    bone.free.rotation = NormalizeArmRotation(freeFit[finger-1] * bone.free.rotation);
+                    const ArmRotation fit = FreePalmFit(side, freeFit[finger-1], g_campaignArms.gripToWrist);
+                    bone.free.rotation = NormalizeArmRotation(fit * bone.free.rotation);
                     if (finger == 2)
-                        pointingParent = g_campaignArms.bindPose[1][2].rotation * bone.free.rotation;
+                        pointingParent = g_campaignArms.bindPose[side][2].rotation * bone.free.rotation;
                 }
             }
             if (finger == 4)
@@ -558,9 +623,9 @@ static void CacheCampaignFingers(void* entity, void* skeleton)
                 const ArmRotation fitted = ArmDirectionChange(inherited.Rotate(bone), aim) * inherited;
                 joint.fist = NormalizeArmRotation(parent.Inverse() * fitted);
                 parent = fitted;
-                const bool relaxedLeftFinger = side == 1 && finger != 0;
-                const float restingSpread = restSpread[finger][segment] + (relaxedLeftFinger ? leftRestFan[finger] : 0.0f);
-                const float restingBend = restBend[finger][segment] + (relaxedLeftFinger ? leftRestFlex[segment] : 0.0f);
+                const bool relaxedFinger = finger != 0;
+                const float restingSpread = restSpread[finger][segment] + (relaxedFinger ? restFan[finger] : 0.0f);
+                const float restingBend = restBend[finger][segment] + (relaxedFinger ? restFlex[segment] : 0.0f);
                 const ArmVector relaxed = forward + across*restingSpread + palm*restingBend;
                 const ArmRotation open = restingParent * joint.open.rotation;
                 const ArmRotation resting = ArmDirectionChange(open.Rotate(bone), relaxed) * open;
@@ -568,6 +633,15 @@ static void CacheCampaignFingers(void* entity, void* skeleton)
                 // Fit the thumb gently to preserve its opposition and the glove's skin weights.
                 joint.rest = finger == 0 ? BlendFingerRotation(joint.open.rotation, rest, 0.48f) : rest;
                 restingParent = restingParent * joint.rest;
+                joint.relaxedRest = joint.rest;
+                if (relaxedFinger)
+                {
+                    const ArmVector direction = forward + across * restingSpread + palm * relaxedSlope[finger - 1][segment];
+                    const ArmRotation inheritedRest = relaxedParent * joint.open.rotation;
+                    const ArmRotation natural = ArmDirectionChange(inheritedRest.Rotate(bone), direction) * inheritedRest;
+                    joint.relaxedRest = NormalizeArmRotation(relaxedParent.Inverse() * natural);
+                    relaxedParent = relaxedParent * joint.relaxedRest;
+                }
                 if (side == 1 && (finger == 1 || finger == 2))
                 {
                     const ArmRotation straight = pointingParent * joint.open.rotation;
@@ -579,11 +653,45 @@ static void CacheCampaignFingers(void* entity, void* skeleton)
                     pointingParent = pointed;
                 }
             }
+            if (side == 1 && finger <= 1)
+            {
+                // Oppose the pads in the free palm's frame, without driving controller input.
+                static const ArmVector pinch[2][3] = {
+                    {ArmVector(0.66f,0.56f,0.50f), ArmVector(0.83f,-0.15f,0.54f), ArmVector(0.92f,-0.38f,0.05f)},
+                    {ArmVector(0.75f,0.02f,0.66f), ArmVector(-0.15f,0.08f,0.98f), ArmVector(-0.85f,0.07f,0.52f)}
+                };
+                const ArmRotation base = finger == 1 && g_palmBones[1][1].id >= 0 ?
+                    g_campaignArms.bindPose[1][2].rotation * g_palmBones[1][1].free.rotation : rootParent;
+                FitHeldDigit(digit, base, forward, across, palm, pinch[finger], &ArmFinger::pinch);
+            }
             if (finger == 0)
             {
                 // Rotate the relaxed thumb at its root so the distal joints follow naturally.
                 const ArmVector opposition = rootParent.Inverse().Rotate(forward.Cross(across));
                 digit[0].rest = NormalizeArmRotation(ArmAxisRotation(opposition, 0.523599f) * digit[0].rest);
+                // Use a relaxed C-shape for the free glove. The base opens away
+                // from the index and toward the palm, then the tip turns back
+                // slightly. The palm basis already mirrors across the two wrists.
+                static const ArmVector freeThumb[] = {
+                    ArmVector(0.47f, 0.65f, 0.61f),
+                    ArmVector(0.71f, 0.36f, 0.60f),
+                    ArmVector(0.90f, 0.05f, 0.42f)
+                };
+                FitHeldDigit(digit, rootParent, forward, across, palm, freeThumb, &ArmFinger::relaxedRest);
+
+                if (side == 1)
+                {
+                    // Move toward the narrow edge, across it, then curl back onto the outside face.
+                    static const ArmVector magazineWrap[] = {
+                        ArmVector(0.62f,0.88f,0.16f), ArmVector(0.45f,0.30f,0.82f), ArmVector(0.35f,-0.86f,0.10f)
+                    };
+                    // Cup the round model with a wider base and a gradual inward curve.
+                    static const ArmVector grenadeWrap[] = {
+                        ArmVector(0.52f,0.87f,0.39f), ArmVector(0.48f,0.06f,0.87f), ArmVector(0.46f,-0.78f,0.24f)
+                    };
+                    FitHeldDigit(digit, rootParent, forward, across, palm, magazineWrap, &ArmFinger::magazineThumb);
+                    FitHeldDigit(digit, rootParent, forward, across, palm, grenadeWrap, &ArmFinger::grenadeThumb);
+                }
             }
         }
     }
@@ -594,7 +702,7 @@ static void CacheCampaignFingers(void* entity, void* skeleton)
 struct CampaignFingerPose
 {
     float rightSqueeze, leftSqueeze;
-    bool armed, grenade, marine, menuPointing, holdingObject, salute;
+    bool armed, grenade, marine, menuPointing, holdingObject, salute, magazine, pinch;
     WeaponSupportStyle support;
     WeaponFingerCurl supportCurl;
     DWORD inputs[2];
@@ -602,9 +710,33 @@ struct CampaignFingerPose
 
 typedef ArmJoint CampaignFingerJoints[5][3];
 
-static bool UsesFreeLeftPalm(const CampaignFingerPose& hand)
+static bool UsesFreePalm(int side, const CampaignFingerPose& hand)
 {
+    if (side == 0) return !hand.armed;
     return !hand.grenade && !hand.holdingObject && hand.support == WeaponSupportNone;
+}
+
+static float GloveSqueeze(float raw, float rest)
+{
+    // Same dead zone and travel as the free fingers in SolveCampaignFingers.
+    const float squeeze = max(0.025f, min(0.95f, raw));
+    return 0.95f * rest + squeeze * (1.0f - rest);
+}
+
+// Both resting gloves share the same curl. Leave special gestures alone.
+// Blend the visual bias away with the fitted surface, not the button edge.
+// The controller signal and the independent thumb/index inputs stay raw.
+static CampaignFingerPose AnimatedGlovePose(int side, const CampaignFingerPose& input,
+                                            float contact)
+{
+    if (!UsesFreePalm(side, input) || input.marine || contact >= 1.0f ||
+        (side == 1 && (input.pinch || input.salute || input.magazine || input.menuPointing)))
+        return input;
+    CampaignFingerPose visual = input;
+    float& squeeze = side == 0 ? visual.rightSqueeze : visual.leftSqueeze;
+    const float biased = GloveSqueeze(squeeze, 0.30f);
+    squeeze = biased + max(0.0f, contact) * (squeeze - biased);
+    return visual;
 }
 
 static ArmRotation BlendFingerRotation(const ArmRotation& from, const ArmRotation& to, float amount)
@@ -622,8 +754,9 @@ static void SolveCampaignFingers(int side, const CampaignFingerPose& hand, Campa
     const bool supported = foregrip || pistolBrace;
     const bool stockGrip = side == 0 && hand.armed;
     const bool grenadeGrip = side == 1 && hand.grenade;
+    const bool magazineGrip = side == 1 && hand.magazine;
     const float squeeze = side == 0 ? hand.rightSqueeze : supported ? 1.0f : hand.leftSqueeze;
-    const bool freeHand = !stockGrip && !supported && !grenadeGrip && !(side == 1 && hand.holdingObject);
+    const bool freeHand = UsesFreePalm(side, hand);
     const float freeCurl = max(0.0f, min(1.0f, (squeeze - 0.025f) / 0.925f));
     const float fistTravel = !stockGrip && !supported && !grenadeGrip ? max(0.0f, min(1.0f, (squeeze - 0.60f) / 0.32f)) : 0.0f;
     const float fistBlend = fistTravel * fistTravel * (3.0f - 2.0f * fistTravel);
@@ -644,34 +777,61 @@ static void SolveCampaignFingers(int side, const CampaignFingerPose& hand, Campa
     const float leftThumbCurl[] = {0.70f, 0.09f, 0.40f};
     const float foregripThumbCurl[] = {0.36f, 0.07f, 0.25f};
     const float weaponTriggerCurl[] = {0.10f, 0.18f, 0.08f};
+    static const float magazineCurl[4][3] = {
+        {0.73f, 0.88f, 0.46f},
+        {0.87f, 1.00f, 0.52f},
+        {0.93f, 1.07f, 0.57f},
+        {0.99f, 1.13f, 0.62f}
+    };
+    // The round grenade needs a wider grip across the palm than the magazine.
+    static const float grenadeCurl[4][3] = {
+        {0.42f, 0.62f, 0.32f},
+        {0.53f, 0.70f, 0.36f},
+        {0.62f, 0.79f, 0.40f},
+        {0.69f, 0.84f, 0.44f}
+    };
+    const float (*heldCurl)[3] = magazineGrip ? magazineCurl : grenadeGrip ? grenadeCurl : NULL;
     for (int finger = 0; finger < 5; ++finger)
         for (int segment = 0; segment < 3; ++segment)
         {
             const ArmFinger& joint = g_fingers[side][finger][segment];
             if (joint.id < 0) continue;
             ArmJoint pose = joint.open;
+            // Keep the original contact translations on an attached right hand only.
+            if (stockGrip) pose.point = joint.stockGrip.point;
+            if (heldCurl)
+            {
+                if (finger == 0)
+                    pose.rotation = magazineGrip ? joint.magazineThumb : joint.grenadeThumb;
+                else
+                    pose.rotation = NormalizeArmRotation(joint.open.rotation *
+                        ArmAxisRotation(joint.curlAxis, heldCurl[finger - 1][segment]));
+                solved[finger][segment] = pose;
+                continue;
+            }
             if (freeHand)
             {
+                if (side == 1 && hand.pinch)
+                {
+                    pose.rotation = finger < 2 ? joint.pinch : joint.fist;
+                    solved[finger][segment] = pose;
+                    continue;
+                }
                 if (side == 1 && hand.salute)
                 {
                     pose.rotation = finger == 2 ? joint.point : joint.fist;
                     solved[finger][segment] = pose;
                     continue;
                 }
-                const bool leftIndex = side == 1 && finger == 1;
-                const bool leftThumb = side == 1 && finger == 0;
-                const float digitCurl = finger == 1 && indexTracked ? index :
-                    finger == 0 && thumbTracked ? thumb * 0.55f : 0.0f;
-                // The left index and thumb follow their own signals in both contexts.
-                // The side grip supplies the common curl for middle, ring, and pinky.
-                const float curlAmount = leftIndex || leftThumb ? digitCurl : max(freeCurl, digitCurl);
+                const bool menuIndex = side == 1 && finger == 1 && hand.menuPointing;
+                const float curlAmount = FreeDigitCurl(finger, freeCurl, input);
                 pose.point = pose.point + joint.restOffset * (1 - curlAmount);
-                pose.rotation = BlendFingerRotation(leftIndex && hand.menuPointing ? joint.point : joint.rest,
+                pose.rotation = BlendFingerRotation(menuIndex ? joint.point : joint.relaxedRest,
                     joint.fist, curlAmount);
                 solved[finger][segment] = pose;
                 continue;
             }
-            if (side == 1 && finger == 0 && !grenadeGrip)
+            if (side == 1 && finger == 0)
             {
                 const float bend = supported ? foregripThumbCurl[segment] : leftThumbCurl[segment];
                 const float amount = !supported && thumbTracked ? thumb : squeeze;
@@ -679,7 +839,7 @@ static void SolveCampaignFingers(int side, const CampaignFingerPose& hand, Campa
             }
             else if (stockGrip || finger == 0)
             {
-                const float amount = finger == 0 && !stockGrip && !grenadeGrip && thumbTracked ? thumb : squeeze;
+                const float amount = finger == 0 && !stockGrip && thumbTracked ? thumb : squeeze;
                 pose.rotation = BlendFingerRotation(joint.open.rotation, joint.stockGrip.rotation, amount);
                 if (stockGrip && finger == 1 && indexTracked)
                     pose.rotation = pose.rotation * ArmAxisRotation(joint.curlAxis, weaponTriggerCurl[segment] * (index - 1.0f));
@@ -688,9 +848,17 @@ static void SolveCampaignFingers(int side, const CampaignFingerPose& hand, Campa
             {
                 const float bend = foregrip ? foregripCurl[finger - 1][segment] :
                     pistolBrace ? pistolCurl[finger - 1][segment] : curl[segment];
-                const ArmVector axis = grenadeGrip || (side == 0 && !indexTracked && !thumbTracked) ? ArmVector(0,0,1) : joint.curlAxis;
-                const float amount = finger == 1 && !supported && !grenadeGrip && indexTracked ? index : squeeze;
+                const ArmVector axis = side == 0 && !indexTracked && !thumbTracked ? ArmVector(0,0,1) : joint.curlAxis;
+                const float amount = finger == 1 && !supported && indexTracked ? index : squeeze;
                 pose.rotation = pose.rotation * ArmAxisRotation(axis, bend * amount);
+            }
+            // Blend only the avatar. Keep the existing live primary index
+            // and all special poses, which already have their own animation.
+            if ((supported || stockGrip) && !(stockGrip && finger == 1))
+            {
+                const float weight = ContactDigitWeight(finger, side == 0 ? hand.rightSqueeze : hand.leftSqueeze, input);
+                if (weight < 1.0f)
+                    pose.rotation = BlendFingerRotation(joint.open.rotation, pose.rotation, weight);
             }
             if (fistBlend > 0.0f)
                 pose.rotation = BlendFingerRotation(pose.rotation, joint.fist, fistBlend);
@@ -698,16 +866,17 @@ static void SolveCampaignFingers(int side, const CampaignFingerPose& hand, Campa
         }
 }
 
-static void FitFreeLeftPalm(const CampaignFingerPose& hand, CampaignFingerJoints& fingers)
+static void FitFreePalm(int side, const CampaignFingerPose& hand, CampaignFingerJoints& fingers)
 {
-    if (!UsesFreeLeftPalm(hand) || g_leftPalm[2].id < 0 || g_leftPalm[3].id < 0 || g_leftPalm[4].id < 0)
+    const CampaignPalmBone* bones = g_palmBones[side];
+    if (!UsesFreePalm(side, hand) || bones[2].id < 0 || bones[3].id < 0 || bones[4].id < 0)
         return;
 
-    const ArmJoint& middleBase = g_leftPalm[2].free;
-    const ArmJoint& ringBase = g_leftPalm[3].free;
-    const ArmJoint& littleBase = g_leftPalm[4].free;
+    const ArmJoint& middleBase = bones[2].free;
+    const ArmJoint& ringBase = bones[3].free;
+    const ArmJoint& littleBase = bones[4].free;
     ArmJoint middleRoot = fingers[2][0];
-    if (hand.salute) middleRoot.rotation = g_fingers[1][2][0].fist;
+    if (side == 1 && hand.salute) middleRoot.rotation = g_fingers[1][2][0].fist;
     const ArmJoint middle = middleBase * middleRoot, little = littleBase * fingers[4][0];
     ArmJoint ring = ringBase * fingers[3][0];
     // Keep the ring knuckle and proximal segment in the row formed by its neighbors
@@ -721,29 +890,290 @@ static void FitFreeLeftPalm(const CampaignFingerPose& hand, CampaignFingerJoints
     const ArmVector direction = next - ring.point;
     if (bone.Length() > 0.001f && direction.Length() > 0.001f)
         ring.rotation = NormalizeArmRotation(ArmDirectionChange(ring.rotation.Rotate(bone), direction) * ring.rotation);
-    if (hand.leftSqueeze > 0.40f)
+    const float closureInput = side == 0 ? hand.rightSqueeze : hand.pinch ? 1.0f : hand.leftSqueeze;
+    if (closureInput > 0.40f)
     {
         // Seat the raised glove plate as the free hand closes. Rebase the next
         // joint so this small adjustment does not change the finger silhouette past it.
         const ArmJoint nextJoint = ring * fingers[3][1];
-        const float closure = min(1.0f, (hand.leftSqueeze - 0.40f) / 0.50f);
+        const float closure = min(1.0f, (closureInput - 0.40f) / 0.50f);
         const float ease = closure * closure * (3.0f - 2.0f * closure);
-        ring.point = ring.point + g_leftRingPadTuck * ease;
+        ring.point = ring.point + g_ringPadTuck[side] * ease;
         fingers[3][1] = ring.Inverse() * nextJoint;
     }
     fingers[3][0] = ringBase.Inverse() * ring;
+}
+
+static float MeasureGripCurl(const CampaignGripContact& contact, ArmJoint parent,
+    const ArmFinger (&digit)[3], const ArmJoint (&pose)[3], const ArmRotation& spread,
+    const float (&closure)[3], float scale, float radius, float* pad = NULL)
+{
+    float clearance = 1.0f;
+    if(pad) *pad = 1.0f;
+    for (int segment = 0; segment < 3; ++segment)
+    {
+        ArmRotation rotation = BlendFingerRotation(digit[segment].rest, digit[segment].fist, closure[segment]);
+        if (segment == 0) rotation = spread * rotation;
+        parent = parent * ArmJoint(rotation, pose[segment].point * scale);
+        const ArmVector bone = segment < 2 ? pose[segment + 1].point :
+            ArmVector(min(0.022f, max(0.012f, pose[2].point.Length() * 0.8f)), 0, 0);
+        const ArmVector span = parent.rotation.Rotate(bone * scale);
+        for (int sample = 1; sample <= 3; ++sample)
+        {
+            const float gap=contact.Distance(parent.point + span * (sample / 3.0f)) - radius;
+            clearance = min(clearance,gap);
+            if(pad && segment==2 && sample>=2) *pad=min(*pad,gap);
+        }
+    }
+    return clearance;
+}
+
+struct CampaignGripCurl
+{
+    ArmRotation spread;
+    float joints[3];
+    float clearance;
+
+    float Amount() const { return (joints[0] + joints[1] + joints[2]) / 3.0f; }
+};
+
+static CampaignGripCurl FitGripCurl(const CampaignGripContact& contact, const ArmJoint& parent,
+    const ArmFinger (&digit)[3], const ArmJoint (&pose)[3], const ArmRotation& spread, float scale, float radius)
+{
+    float best = 0, bestClearance = -1.0f, lastClear = -1.0f;
+    const int steps = 8;
+    for (int step = 0; step <= steps; ++step)
+    {
+        const float amount = step / (float)steps;
+        const float sample[] = {amount, amount, amount};
+        const float gap = MeasureGripCurl(contact, parent, digit, pose, spread, sample, scale, radius);
+        if (gap > bestClearance)
+        {
+            best = amount;
+            bestClearance = gap;
+        }
+        if (gap >= 0) lastClear = amount;
+        else if (lastClear >= 0)
+        {
+            float blocked = amount;
+            for (int refine = 0; refine < 4; ++refine)
+            {
+                const float mid = (lastClear + blocked) * 0.5f;
+                const float sample[] = {mid, mid, mid};
+                if (MeasureGripCurl(contact, parent, digit, pose, spread, sample, scale, radius) >= 0) lastClear = mid;
+                else blocked = mid;
+            }
+            break;
+        }
+    }
+    // A blocked base joint can still leave room for the tip to close.
+    const float amount = lastClear >= 0 ? lastClear : best;
+    CampaignGripCurl fit = {spread, {amount, amount, amount}, 0};
+    const float clearance = min(0.0f, MeasureGripCurl(contact, parent, digit, pose, spread, fit.joints, scale, radius));
+    for (int segment = 2; segment >= 0 && amount < 0.999f; --segment)
+    {
+        float previous = amount;
+        for (int step = 1; step <= steps; ++step)
+        {
+            fit.joints[segment] = amount + (1.0f - amount) * step / steps;
+            if (MeasureGripCurl(contact, parent, digit, pose, spread, fit.joints, scale, radius) < clearance)
+            {
+                fit.joints[segment] = previous;
+                break;
+            }
+            previous = fit.joints[segment];
+        }
+    }
+    fit.clearance = MeasureGripCurl(contact, parent, digit, pose, spread, fit.joints, scale, radius);
+    return fit;
+}
+
+// Per-segment refinement for the visible glove. A knuckle touching the
+// outside hull cannot certify fingertip contact. Relax that joint as needed
+// and curl the outer two towards the local profile, checking the whole chain.
+static float RefineGlovePads(const CampaignGripContact& contact, const ArmJoint& parent,
+    const ArmFinger (&digit)[3], const ArmJoint (&pose)[3], CampaignGripCurl& fit, float scale, float radius)
+{
+    float pad;
+    fit.clearance=MeasureGripCurl(contact,parent,digit,pose,fit.spread,fit.joints,scale,radius,&pad);
+    const float floor=min(-.00035f,fit.clearance);
+    float score=(float)fabs(pad)+max(0.f,-fit.clearance)*6.f;
+    const float options[][3]={{-.16f,.21f,.13f},{-.10f,.08f,.27f},{.14f,-.10f,0},
+        {0,.16f,0},{0,0,.21f},{.12f,0,0},{0,-.12f,0},{0,0,-.13f},{-.12f,0,0}};
+    for(int pass=0; pass<3 && score>.0004f; ++pass)
+    {
+        const float step=pass==0?1.f:pass==1?.45f:.18f;
+        for(int i=0; i<ARRAYSIZE(options); ++i)
+        {
+            float candidate[3];
+            for(int j=0; j<3; ++j)
+                candidate[j]=min(1.f,max(0.f,fit.joints[j]+step*options[i][j]));
+            float trialPad;
+            const float gap=MeasureGripCurl(contact,parent,digit,pose,fit.spread,candidate,scale,radius,&trialPad);
+            const float cost=(float)fabs(trialPad)+max(0.f,-gap)*6.f;
+            if(gap<floor || cost+.00001f>=score) continue;
+            score=cost;
+            pad=trialPad;
+            fit.clearance=gap;
+            memcpy(fit.joints,candidate,sizeof(candidate));
+        }
+    }
+    return pad;
+}
+
+static void LimitCampaignHeldFingers(void* skeleton, const ULONG_PTR* table, const CampaignFingerPose& hand,
+    const CampaignGripContact& contact, const ArmJoint& wristWorld, float scale, CampaignFingerJoints& fingers,
+    ULONGLONG now)
+{
+    const ArmParentId parentId = (ArmParentId)table[4];
+    const ArmGetJoint bind = (ArmGetJoint)table[11];
+    const ArmJoint bindToWrist = g_campaignArms.bindPose[1][2].Inverse();
+    const ArmJoint wristInContact = contact.modelFromWorld * wristWorld;
+    int fitted = 0, limited = 0;
+    float thumbClosure = -1.0f, thumbGap = 0.0f;
+    float pads[5]={}, worst=1.f;
+    for (int finger = 0; finger < 5; ++finger)
+    {
+        const ArmFinger (&digit)[3] = g_fingers[1][finger];
+        if (digit[0].id < 0 || digit[1].id < 0 || digit[2].id < 0 ||
+            parentId(skeleton, digit[1].id) != digit[0].id || parentId(skeleton, digit[2].id) != digit[1].id) continue;
+        const short jointParent = parentId(skeleton, digit[0].id);
+        if (jointParent < 0) continue;
+        const CampaignPalmBone& palm = g_palmBones[1][finger];
+        const ArmJoint relativeParent = finger > 0 && UsesFreePalm(1, hand) && palm.id == jointParent ?
+            palm.free : bindToWrist * *bind(skeleton, jointParent);
+        const ArmJoint parent = wristInContact * ArmJoint(relativeParent.rotation, relativeParent.point * scale);
+        const float radius = (finger == 0 ? 0.008f : 0.006f) * scale;
+        ArmJoint (&pose)[3] = fingers[finger];
+        CampaignGripCurl fit = FitGripCurl(contact, parent, digit, pose, ArmRotation(), scale, radius);
+        if (finger == 0 && (fit.Amount() < 0.65f || fit.clearance < 0))
+        {
+            // Let the thumb open around the object at its base before curling the tip.
+            const ArmVector center = (contact.bounds.low + contact.bounds.high) * 0.5f;
+            const ArmVector outward = pose[0].point * scale - parent.rotation.Inverse().Rotate(center - parent.point);
+            const ArmVector along = digit[0].rest.Rotate(pose[1].point);
+            const ArmVector axis = along.Cross(outward);
+            const float length = axis.Length();
+            for (int step = 1; length > 0.00001f && step <= 4; ++step)
+            {
+                const ArmRotation spread = ArmAxisRotation(axis * (1.0f / length), step * 0.1745329f);
+                const CampaignGripCurl candidate = FitGripCurl(contact, parent, digit, pose, spread, scale, radius);
+                const bool clearsWithMoreCurl = candidate.clearance >= 0 && candidate.clearance < 0.012f &&
+                    candidate.Amount() > fit.Amount() + 0.025f;
+                const bool reducesClipping = fit.clearance < 0 && candidate.clearance > fit.clearance + 0.001f;
+                if (clearsWithMoreCurl || reducesClipping)
+                    fit = candidate;
+            }
+        }
+        if (hand.magazine && !(g_scarabReloadAmmo & g_manualReloadNova))
+        {
+            pads[finger]=RefineGlovePads(contact,parent,digit,pose,fit,scale,radius)*1000.f;
+            worst=min(worst,fit.clearance);
+        }
+        if (finger == 0)
+        {
+            thumbClosure = fit.Amount();
+            thumbGap = fit.clearance;
+        }
+        for (int segment = 0; segment < 3; ++segment)
+        {
+            const ArmRotation rotation = BlendFingerRotation(digit[segment].rest, digit[segment].fist, fit.joints[segment]);
+            pose[segment].rotation = segment == 0 ? fit.spread * rotation : rotation;
+        }
+        ++fitted;
+        if (fit.Amount() < 0.999f) ++limited;
+    }
+    static ULONGLONG next;
+    if (CampaignWeaponAuditEnabled() && now >= next)
+    {
+        next = now + 400;
+        char line[160];
+        AppendTextFile("campaign_arms.txt", line, sprintf(line,
+            "Held finger contact item=%s fitted=%d limited=%d thumb=%.3f thumbGap=%.2fmm\n",
+            hand.magazine ? "magazine" : "frag", fitted, limited, thumbClosure, thumbGap * 1000.0f));
+        if(hand.magazine && !(g_scarabReloadAmmo & g_manualReloadNova))
+            AppendTextFile("campaign_arms.txt",line,sprintf(line,
+                "Glove tip gaps tick=%I64u mm=(%.2f %.2f %.2f %.2f %.2f) min=%.2f shape=%d\n",
+                now,pads[0],pads[1],pads[2],pads[3],pads[4],worst*1000.f,contact.palm != NULL));
+    }
+}
+
+// Forward kinematics in wrist space. Read the actual posed digits, never the menu ray.
+static bool LeftPinchMidpoint(void* skeleton, const ULONG_PTR* table, const CampaignFingerJoints& pose, ArmVector& midpoint)
+{
+    const ArmParentId parent = (ArmParentId)table[4];
+    const ArmGetJoint bind = (ArmGetJoint)table[11];
+    const ArmJoint toWrist = g_campaignArms.bindPose[1][2].Inverse();
+    ArmVector tips[2];
+    for (int d = 0; d < 2; ++d)
+    {
+        const ArmFinger* bones = g_fingers[1][d];
+        if (bones[0].id < 0 || bones[1].id < 0 || bones[2].id < 0 ||
+            parent(skeleton, bones[1].id) != bones[0].id || parent(skeleton, bones[2].id) != bones[1].id) return false;
+        const int root = parent(skeleton, bones[0].id);
+        if (root < 0) return false;
+        ArmJoint tip = root == g_palmBones[1][d].id ? g_palmBones[1][d].free : toWrist * *bind(skeleton, root);
+        for (int j = 0; j < 3; ++j) tip = tip * pose[d][j];
+        const float tipLength = min(0.022f, max(0.012f, bones[2].open.point.Length() * 0.8f));
+        tips[d] = tip.point + tip.rotation.Rotate(ArmVector(tipLength,0,0));
+    }
+    midpoint = (tips[0] + tips[1]) * 0.5f;
+    return midpoint.Length() < 0.25f;
+}
+
+// Compute the contact frame from the glove in grip space. The unoccupied
+// visual slot carries this result to the bridge so free and guided poses agree.
+static void PublishGloveFit(const ArmVector* points, ULONGLONG now)
+{
+    float* words=g_rifleData->inventoryPropTransforms[0];
+    memset(words,0,28);
+    const CampaignInventoryShape& shape = ActiveInventoryShape();
+    const CampaignGripBounds& box = shape.bounds;
+    if(!g_rifleSlot.id || g_rifleSlot.item!=g_scarabReloadItem ||
+        (g_scarabReloadAmmo & g_manualReloadNova) || !box.Valid()) return;
+    const ArmRotation inverse=g_freeWristPitch.Inverse();
+    const ArmVector roots=inverse.Rotate((points[9]+points[13])*.5f);
+    const float width=(points[5]-points[17]).Length();
+    const float reach=((points[10]-points[9]).Length()+(points[14]-points[13]).Length())*.5f;
+    if (!(width>.024f && width<.135f && reach>.012f && reach<.085f)) return;
+    const float* section=shape.palm.support[CampaignPalmProfile::Layers/2];
+    const float nearFace=(shape.palm.ready?section[6]:-box.low.x)*g_rifleModelScale;
+    const float farEdge=(shape.palm.ready?section[3]:box.high.y)*g_rifleModelScale;
+    // Surface against the padded palm. Leave the first segment extending
+    // around the edge. Preserve the original alignment across the palm.
+    const float x=max(.023f,min(.058f,nearFace+width*.33f));
+    const float y=max(-reach*.72f,min(.0f,roots.z-reach*.58f+farEdge));
+    const float z=-width*.235f;
+    const DWORD tag=0x54494647u;
+    const float v[3]={x,y,z};
+    memcpy(words,v,sizeof(v));
+    memcpy(words+3,&g_rifleSlot.id,sizeof(DWORD));
+    memcpy(words+4,&now,sizeof(now));
+    memcpy(words+6,&tag,sizeof(tag));
+    static ULONGLONG next;
+    if(CampaignWeaponAuditEnabled() && now>=next && (g_riflePose.inventoryPropMask&4u))
+    {
+        next=now+900;
+        char line[180];
+        AppendTextFile("campaign_arms.txt",line,sprintf(line,
+            "Glove fit local=(%.4f %.4f %.4f) shape=%d edge=%.4f roots=%.4f width=%.4f span=%.4f\n",
+            x,y,z,shape.palm.ready,farEdge,roots.z,width,reach));
+    }
 }
 
 static bool PublishCampaignMenuHand(void* skeleton, const ULONG_PTR* table,
     const CampaignFingerJoints& fingers, float scale, ULONGLONG now, ArmVector* wristPoints)
 {
     static const bool audit = strstr(GetCommandLineA(), "-vr-menu-hand-audit") != NULL;
-    if (!g_rifleData || (!(g_riflePose.handFlags & g_rifleMenuPointing) && !audit)) return false;
+    const bool boltContact = (g_riflePose.handFlags & g_rifleScarabReload) &&
+        g_scarabReloadAmmo && (!(g_scarabReloadAmmo & g_manualReloadNova) ||
+            ((g_scarabReloadAmmo & g_scarabBoltOpen) && !(g_scarabReloadAmmo & g_scarabMagazineOut)));
+    if (!g_rifleData || (!(g_riflePose.handFlags & g_rifleMenuPointing) && !audit && !boltContact)) return false;
     const ArmParentId parent = (ArmParentId)table[4];
     const ArmGetJoint bind = (ArmGetJoint)table[11];
     const ArmJoint modelToWrist = g_campaignArms.bindPose[1][2].Inverse();
     const ArmVector wristToPalm = g_campaignArms.wristToPalm[1];
-    const ArmRotation wristInGrip = g_freeLeftWristPitch * g_campaignArms.gripToWrist[1];
+    const ArmRotation wristInGrip = g_freeWristPitch * g_campaignArms.gripToWrist[1];
     ArmVector points[kMenuHandPoints];
     wristPoints[0] = ArmVector();
     points[0] = wristInGrip.Rotate(wristToPalm * -scale);
@@ -757,7 +1187,7 @@ static bool PublishCampaignMenuHand(void* skeleton, const ULONG_PTR* table,
         const int root = parent(skeleton, bones[0].id);
         if (root < 0) return false;
         // This hand is free. Use the same palm pose for the pointer and the glove.
-        ArmJoint solved = root == g_leftPalm[digit].id ? g_leftPalm[digit].free : modelToWrist * *bind(skeleton, root);
+        ArmJoint solved = root == g_palmBones[1][digit].id ? g_palmBones[1][digit].free : modelToWrist * *bind(skeleton, root);
         ArmJoint extended = solved;
         ArmVector* stem = points + 1 + 4*digit;
         ArmVector* wristStem = wristPoints + 1 + 4*digit;
@@ -782,6 +1212,7 @@ static bool PublishCampaignMenuHand(void* skeleton, const ULONG_PTR* table,
     const DWORD lock = WaitForSingleObject(g_rifleMutex, 0);
     if (lock == WAIT_OBJECT_0)
     {
+        PublishGloveFit(points, now);
         memcpy(g_rifleData->menuHandPoints, points, sizeof(points));
         memcpy(g_rifleData->menuPointingLine, ray, sizeof(ray));
         g_rifleData->menuHandTick = now;
@@ -790,13 +1221,13 @@ static bool PublishCampaignMenuHand(void* skeleton, const ULONG_PTR* table,
     return true;
 }
 
-static void SetFreeLeftPalm(void* skeleton, ArmSetJoint set, bool active)
+static void SetFreePalm(int side, void* skeleton, ArmSetJoint set, bool active)
 {
     const ULONG_PTR* table = *(const ULONG_PTR**)skeleton;
     const ArmGetJoint relative = (ArmGetJoint)table[9];
     for (int finger = 1; finger < 5; ++finger)
     {
-        LeftPalmBone& bone = g_leftPalm[finger];
+        CampaignPalmBone& bone = g_palmBones[side][finger];
         if (bone.id < 0 || (!active && !bone.overridden)) continue;
         const ArmJoint live = *relative(skeleton, bone.id);
         const float orientation = (float)fabs(live.rotation.axis.Dot(bone.free.rotation.axis) +
@@ -814,10 +1245,35 @@ static void SetFreeLeftPalm(void* skeleton, ArmSetJoint set, bool active)
     }
 }
 
+// Use the free glove's thumb arc for all equipped poses. The palm stays
+// animated and the live thumb channel remains independent of squeeze.
+static void PoseEquippedGloveThumb(DWORD input, CampaignFingerJoints& solved)
+{
+    const ArmFinger* thumb = g_fingers[0][0];
+    if (thumb[0].id < 0 || thumb[1].id < 0 || thumb[2].id < 0) return;
+    const float amount = FreeDigitCurl(0, 0.0f, input);
+    for (int i = 0; i < 3; ++i)
+        solved[0][i].rotation = BlendFingerRotation(thumb[i].relaxedRest, thumb[i].fist, amount);
+}
+
+// Preserve the animated palm, joint positions, thumb and index. Use the same
+// relaxed-to-fist rotation as the free glove, before caching for stereo draws.
+static void CurlRightLowerDigits(float raw, CampaignFingerJoints& solved)
+{
+    const float amount = max(0.0f, min(1.0f, (GloveSqueeze(raw, 0.65f) - 0.025f) / 0.925f));
+    for (int digit = 2; digit < 5; ++digit)
+        for (int joint = 0; joint < 3; ++joint)
+        {
+            const ArmFinger& bone = g_fingers[0][digit][joint];
+            if (bone.id >= 0)
+                solved[digit][joint].rotation = BlendFingerRotation(bone.relaxedRest, bone.fist, amount);
+        }
+}
+
 static void ApplyCampaignFingers(int side, void* skeleton, ArmSetJoint set, const CampaignFingerPose& hand,
     const CampaignFingerJoints& solved)
 {
-    if (side == 1) SetFreeLeftPalm(skeleton, set, UsesFreeLeftPalm(hand));
+    SetFreePalm(side, skeleton, set, UsesFreePalm(side, hand));
     for (int finger = 0; finger < 5; ++finger)
         for (int segment = 0; segment < 3; ++segment)
         {
@@ -847,7 +1303,8 @@ static void RestoreCampaignArms(void* actorEntity)
                 if (((RifleGetObject)characterTable[5])(lastCharacter) == g_fingerSkeleton)
                 {
                     const ULONG_PTR* table = *(const ULONG_PTR**)g_fingerSkeleton;
-                    SetFreeLeftPalm(g_fingerSkeleton, (ArmSetJoint)table[15], false);
+                    for (int side = 0; side < 2; ++side)
+                        SetFreePalm(side, g_fingerSkeleton, (ArmSetJoint)table[15], false);
                 }
             }
         }
@@ -1147,6 +1604,8 @@ struct CampaignDrawPose
     CampaignTorsoCorrection torso;
     ArmJoint arms[2][3];
     ArmJoint shoulders[2];
+    ArmJoint lower[2][2];
+    ArmJoint solvedRightWrist;
     ArmVector palmTarget[2];
     CampaignFingerPose fingers;
     CampaignFingerJoints fingerJoints[2];
@@ -1154,6 +1613,43 @@ struct CampaignDrawPose
     float world[12];
 };
 static CampaignDrawPose g_campaignDrawPose;
+
+// Relative rotations of intermediate twist bones can change between the pose
+// solve and the draw. Read only those bones, never a cached absolute parent
+// from before the upper arm was set. Fall back for an unknown hierarchy.
+static bool CurrentArmParent(void* skeleton, const ULONG_PTR* table, int side, int joint,
+    const ArmJoint& previous, ArmJoint& parent)
+{
+    const int stop = g_campaignArms.joints[side][joint-1];
+    int id = g_campaignArms.parents[side][joint];
+    if (id == stop) { parent = previous; return true; }
+    const ArmParentId parentOf = (ArmParentId)table[4];
+    const ArmGetJoint local = (ArmGetJoint)table[9];
+    ArmJoint link;
+    for (int depth = 0; id >= 0 && id != stop && depth < 4; ++depth)
+    {
+        link = *local(skeleton, id) * link;
+        id = parentOf(skeleton, id);
+    }
+    if (id != stop || !(link.point.Length() < .65f)) return false;
+    parent = previous * link;
+    return true;
+}
+
+static float DrawWristError(const CampaignDrawPose& pose, const ULONG_PTR* table,
+    int side, const ArmJoint& shoulderParent, const float* matrix)
+{
+    const ArmGetJoint local = (ArmGetJoint)table[9];
+    ArmJoint actual = shoulderParent * *local(pose.skeleton, g_campaignArms.joints[side][0]);
+    for (int j=1; j<3; ++j)
+    {
+        ArmJoint parent;
+        if (!CurrentArmParent(pose.skeleton,table,side,j,actual,parent)) return -1;
+        actual = parent * *local(pose.skeleton, g_campaignArms.joints[side][j]);
+    }
+    const ArmVector expected = ArmWorldPoint(pose.world, pose.lower[side][1].point);
+    return (ArmWorldPoint(matrix,actual.point)-expected).Length();
+}
 
 static void RepairCampaignDrawPose(const float* matrix, const float* offset)
 {
@@ -1178,6 +1674,10 @@ static void RepairCampaignDrawPose(const float* matrix, const float* offset)
         ArmMatrixRotation(matrix).Inverse() * ArmMatrixRotation(tracked.world) : ArmRotation();
     const float lengthRatio = rebase ? solveScale / drawScale : 1.0f;
     const ArmGetJoint absolute = (ArmGetJoint)table[7];
+    static const bool checkDraw = GetEnvironmentVariableA("C2VR_TRAY_DRAW_CHECK", NULL, 0) != 0;
+    static ULONGLONG nextWristCheck;
+    const bool sample = checkDraw && rebase && now >= nextWristCheck;
+    if (sample) nextWristCheck = now + 33;
 
     if (torso.joint >= 0 && rebase)
     {
@@ -1205,7 +1705,7 @@ static void RepairCampaignDrawPose(const float* matrix, const float* offset)
             set(tracked.skeleton, parentJoint, &collar);
         }
 
-        ArmJoint upper = tracked.arms[side][0];
+        ArmJoint upper = tracked.arms[side][0], previous;
         if (rebase)
         {
             // Retarget the frozen world-space chain to this draw's actual basis.
@@ -1214,16 +1714,43 @@ static void RepairCampaignDrawPose(const float* matrix, const float* offset)
             const ArmJoint desired(NormalizeArmRotation(drawFromSolve * solved.rotation),
                 ArmLocalPoint(matrix, ArmWorldPoint(tracked.world, solved.point)));
             upper = shoulderParent.Inverse() * desired;
+            previous = desired;
         }
         set(tracked.skeleton, g_campaignArms.joints[side][0], &upper);
+        bool useSolved = rebase && !tracked.fingers.marine;
         for (int joint = 1; joint < 3; ++joint)
         {
             ArmJoint lower = tracked.arms[side][joint];
             lower.point = lower.point * lengthRatio;
+            ArmJoint parent;
+            if (useSolved && CurrentArmParent(tracked.skeleton, table, side, joint, previous, parent))
+            {
+                const ArmJoint& solved = tracked.lower[side][joint-1];
+                const ArmJoint desired(NormalizeArmRotation(drawFromSolve * solved.rotation),
+                    ArmLocalPoint(matrix, ArmWorldPoint(tracked.world, solved.point)));
+                lower = parent.Inverse() * desired;
+                lower.rotation = NormalizeArmRotation(lower.rotation);
+                previous = desired;
+            }
+            else useSolved = false;
             set(tracked.skeleton, g_campaignArms.joints[side][joint], &lower);
         }
         if (!tracked.fingers.marine)
             ApplyCampaignFingers(side, tracked.skeleton, set, tracked.fingers, tracked.fingerJoints[side]);
+        if (useSolved)
+        {
+            // Compare against the solved wrist, not the controller beyond reach.
+            const float error = DrawWristError(tracked,table,side,shoulderParent,matrix);
+            static ULONGLONG nextWarning[2];
+            if (sample || (error > .035f && now >= nextWarning[side]))
+            {
+                if (error > .035f) nextWarning[side]=now+300;
+                char log[168];
+                int size = sprintf(log,"Wrist draw tick=%I64u side=%d complete=%d age=%I64u offsetMm=%.3f\n",
+                    now,side,error>=0,now-tracked.tick,error*1000.f);
+                AppendTextFile("campaign_arms.txt",log,size);
+            }
+        }
     }
 
     if (CampaignGrabAuditEnabled() && g_campaignGrabDraw.targetId && g_campaignGrabDraw.tick == tracked.tick)
@@ -1323,10 +1850,10 @@ static void RepairCampaignDrawPose(const float* matrix, const float* offset)
                 actual.Length() * 1000, expected.Length() * 1000, (actual - expected).Length() * 1000,
                 (drawnKnuckle.point - expectedModel.point).Length() * 1000, rotationMatch,
                 tracked.fingers.armed, tracked.fingers.menuPointing, root.x, root.y, root.z, next.x, next.y, next.z));
-            if (g_leftPalm[3].id >= 0 && UsesFreeLeftPalm(tracked.fingers))
+            if (g_palmBones[1][3].id >= 0 && UsesFreePalm(1, tracked.fingers))
             {
-                const ArmJoint liveParent = fromWrist * *absolute(tracked.skeleton, g_leftPalm[3].id);
-                const ArmJoint& fitted = g_leftPalm[3].free;
+                const ArmJoint liveParent = fromWrist * *absolute(tracked.skeleton, g_palmBones[1][3].id);
+                const ArmJoint& fitted = g_palmBones[1][3].free;
                 const float palmMatch = (float)fabs(liveParent.rotation.axis.Dot(fitted.rotation.axis) +
                     liveParent.rotation.w * fitted.rotation.w);
                 AppendTextFile("campaign_arms.txt", line, sprintf(line,
@@ -1334,7 +1861,8 @@ static void RepairCampaignDrawPose(const float* matrix, const float* offset)
                     now, (liveParent.point - fitted.point).Length() * 1000, palmMatch));
             }
         }
-        if (!tracked.fingers.marine && (tracked.fingers.inputs[0] || tracked.fingers.inputs[1]))
+        if (!tracked.fingers.marine && (tracked.fingers.pinch || tracked.fingers.inputs[0] || tracked.fingers.inputs[1] ||
+            tracked.fingers.magazine || tracked.fingers.grenade))
         {
             const ArmGetJoint relative = (ArmGetJoint)table[9];
             for (int side = 0; side < 2; ++side)
@@ -1347,9 +1875,9 @@ static void RepairCampaignDrawPose(const float* matrix, const float* offset)
                 const ArmRotation& r = relative(tracked.skeleton, ringJoint)->rotation;
                 const ArmRotation& p = relative(tracked.skeleton, pinkyJoint)->rotation;
                 AppendTextFile("campaign_arms.txt", line, sprintf(line,
-                    "Finger draw tick=%I64u rig=%s side=%d grip=%d grenade=%d input=%lu thumb=(%.4f,%.4f,%.4f,%.4f) index=(%.4f,%.4f,%.4f,%.4f) ring=(%.4f,%.4f,%.4f,%.4f) pinky=(%.4f,%.4f,%.4f,%.4f)\n",
-                    now, firstPerson ? "arms-only" : "full", side, tracked.fingers.support, tracked.fingers.grenade,
-                    tracked.fingers.inputs[side], t.axis.x,t.axis.y,t.axis.z,t.w, i.axis.x,i.axis.y,i.axis.z,i.w,
+                    "Finger draw tick=%I64u rig=%s side=%d grip=%d magazine=%d grenade=%d pinch=%d input=%lu thumb=(%.4f,%.4f,%.4f,%.4f) index=(%.4f,%.4f,%.4f,%.4f) ring=(%.4f,%.4f,%.4f,%.4f) pinky=(%.4f,%.4f,%.4f,%.4f)\n",
+                    now, firstPerson ? "arms-only" : "full", side, tracked.fingers.support, tracked.fingers.magazine, tracked.fingers.grenade,
+                    side == 1 && tracked.fingers.pinch, tracked.fingers.inputs[side], t.axis.x,t.axis.y,t.axis.z,t.w, i.axis.x,i.axis.y,i.axis.z,i.w,
                     r.axis.x,r.axis.y,r.axis.z,r.w, p.axis.x,p.axis.y,p.axis.z,p.w));
             }
         }
@@ -1443,6 +1971,8 @@ static void CaptureCampaignForearm(const float* camera, StereoForearm& sample, b
     sample.elbow[0] = elbow.x; sample.elbow[1] = elbow.z; sample.elbow[2] = -elbow.y;
     sample.dorsal[0] = dorsal.x; sample.dorsal[1] = dorsal.z; sample.dorsal[2] = -dorsal.y;
     sample.radius = arm.radius;
+    sample.mapPose[0] = camera[3]; sample.mapPose[1] = camera[7];
+    sample.mapPose[2] = camera[1]; sample.mapPose[3] = camera[5];
     if (arm.menuHandScale > 0.0f)
     {
         sample.menuHandScale = arm.menuHandScale;
@@ -1469,7 +1999,7 @@ static void CaptureCampaignForearm(const float* camera, StereoForearm& sample, b
 
 static bool SolveCampaignArm(int side, ArmVector shoulder, const ArmVector& palm,
     const ArmRotation& wristRotation, const ArmVector& wristToPalm, float lengthScale, bool freeHand, ArmJoint* relative,
-    bool grabContact, float drawYaw, bool trackShoulderHeight, const ArmJoint* correctedChest, ArmJoint& clavicleLocal, ArmJoint& clavicleModel,
+    float freeReachLimit, float drawYaw, bool trackShoulderHeight, const ArmJoint* correctedChest, ArmJoint& clavicleLocal, ArmJoint& clavicleModel,
     float& elbowRoll, float& forearmRoll,
     ArmVector* solvedPalm, ArmJoint* solvedLower, ArmJoint& solvedUpper)
 {
@@ -1544,7 +2074,7 @@ static bool SolveCampaignArm(int side, ArmVector shoulder, const ArmVector& palm
     if (!(actualDistance >= 0.0f)) return false;
     const ArmVector axis = actualDistance > 0.001f ? reach * (1.0f / actualDistance) : ArmVector(0,1,0);
     const float reachScale = max(1.0f, actualDistance / maxReach);
-    const float stretch = grabContact ? min(1.28f, reachScale) : freeHand ? 1.0f : reachScale;
+    const float stretch = freeHand ? min(freeReachLimit, reachScale) : reachScale;
     const float upper = upperLength * stretch, lower = lowerLength * stretch;
     const float distance = max(fabs(upper - lower) + 0.001f,
         freeHand ? min(maxReach*stretch, actualDistance) : actualDistance);
@@ -1618,9 +2148,178 @@ static bool ReportMenuArmPoseFailure(const char* reason, ULONGLONG now)
     return false;
 }
 
+// The avatar's reach limit can leave a short calibrated arm behind its controller.
+// Predict where the glove would be *without* that limit using the last local
+// skeleton and this frame's tracked poses. This can ease the arm limit only.
+// Selection still requires a separate intersection on the final, drawn glove.
+static ArmVector ScarabControlBox(float scale)
+{
+    return ArmVector(0.042f, 0.038f, 0.034f) * scale;
+}
+
+static float ScarabGloveReach(const float* base, const float* weapon, const ArmRotation& hand,
+    const ArmVector& palm, float scale, ULONGLONG now)
+{
+    if (g_riflePose.scarabBoltItem != g_rifleSlot.id || now - g_riflePose.scarabBoltTick > 125 ||
+        now - g_riflePose.menuHandTick > 125) return 0;
+    const ArmRotation inverse = ArmMatrixRotation(weapon).Inverse();
+    const float* aim = g_riflePose.matrix;
+    const float* offset = g_riflePose.scarabBoltOffset;
+    const ArmVector local = inverse.Rotate(palm - ArmWorldPoint(base, ArmVector(aim[3], aim[7], aim[11]))) -
+        ArmVector(offset[0], -offset[2], offset[1]);
+    const ArmRotation wrist = inverse * ArmMatrixRotation(base) * hand;
+    const ArmVector box = ScarabControlBox(scale);
+    float blend = 0;
+    for (int j = 0; j < 4; ++j)
+    {
+        const int joint = (j < 2 ? 7 : 3) + (j & 1);
+        const float* finger = g_riflePose.menuHandPoints[joint];
+        const ArmVector p = local + wrist.Rotate(ArmVector(finger[0], finger[1], finger[2]));
+        const float span = (float)max(fabs(p.x)/box.x, max(fabs(p.y)/box.y, fabs(p.z)/box.z));
+        blend = max(blend, min(1.0f, (5.0f - span) / 3.0f));
+    }
+    return blend * blend * (3.0f - 2.0f * blend);
+}
+
+// A visual constraint only. Raw controller positions and actions remain untouched.
+struct CampaignPinchRail
+{
+    DWORD owner;
+    ULONGLONG tick;
+    float start, fraction;
+    ArmVector point;
+    bool Update(DWORD id, ULONGLONG now, const ArmVector& raw, const ArmVector& origin,
+        const ArmVector& path, float initial)
+    {
+        const float length2 = path.Dot(path);
+        if (!(length2 > 0.000001f) || !id) return false;
+        const float along = (raw - origin).Dot(path) / length2;
+        if (owner != id || !tick || now < tick || now - tick > 125) start = along - initial;
+        fraction = max(0.0f, min(1.0f, along - start));
+        point = origin + path * fraction;
+        // A stale sample must never pull the arm across the room.
+        if (!((point - raw).Length() < 0.16f)) { tick = 0; return false; }
+        tick = now;
+        owner = id;
+        return true;
+    }
+};
+static CampaignPinchRail g_gloveRail;
+static bool AttachGloveToSlider(const float* world, float scale, ULONGLONG now, const ArmVector& raw);
+
+#include "SceneCarry.h"
+
+// One world-space interaction on the upper landing in Warehouse.
+// Switch1 local bounds x=0..0.04007, scale 1.8698. Only the center of the plate responds.
+struct GouldDoorbell {
+    struct Contact {
+        ArmVector last;
+        ULONGLONG tick;
+        bool armed;
+    } hand[2];
+    bool nearby, pending;
+    ULONGLONG nextHint, pressed, sample, debug;
+    ArmVector Center() const {return ArmVector(111.35668f+.0400725f*1.8698f,365.38354f,74.658913f);}
+    void Update(const float* base,bool active,ULONGLONG now){
+        ArmVector delta=Center()-ArmVector(base[3],base[7],base[11]);
+        nearby=active && delta.x<0 && delta.Dot(delta)<1.75f &&
+               delta.Dot(ArmVector(base[1],base[5],base[9]))>.45f*delta.Length() && UpgradeGameFocused();
+        if(!nearby){pending=false;hand[0].armed=hand[1].armed=false;return;}
+        if(pending && now>=sample && now-sample<100 && now-pressed>500){
+            pressed=now;nextHint=now+650;
+            RunConsoleCommand("#if not C2VRGouldBell then Script.ReloadScript('Scripts/Crysis2VR/GouldBell.lua') end if C2VRGouldBell then C2VRGouldBell(true) end");
+#ifdef C2VR_BELL_TRACE
+            AppendTextFile("campaign_arms.txt","VRBell request\n",15);
+#endif
+        }else if(now>=nextHint){
+            nextHint=now+300;
+            RunConsoleCommand("#if not C2VRGouldBell then Script.ReloadScript('Scripts/Crysis2VR/GouldBell.lua') end if C2VRGouldBell then C2VRGouldBell(false) end");
+        }
+        pending=false;
+    }
+    void Finger(int side,void* skeleton,const ULONG_PTR* table,const ArmJoint& wrist,const float* world,
+                const CampaignFingerJoints& pose,bool freeHand,DWORD input,ULONGLONG now){
+        if(!nearby)return;
+        Contact& c=hand[side];
+        const ArmFinger* bones=g_fingers[side][1];
+        if(!freeHand || (input&255)>64 || bones[0].id<0 || bones[1].id<0 || bones[2].id<0){c.armed=false;return;}
+        const int root=((ArmParentId)table[4])(skeleton,bones[0].id);
+        if(root<0){c.armed=false;return;}
+        ArmJoint index=root==g_palmBones[side][1].id ? g_palmBones[side][1].free :
+            g_campaignArms.bindPose[side][2].Inverse()* *((ArmGetJoint)table[11])(skeleton,root);
+        for(int i=0;i<3;i++)index=index*pose[1][i];
+        const float extent=min(.022f,max(.012f,bones[2].open.point.Length()*.8f));
+        const ArmJoint joint=wrist*index;
+        const ArmVector tip=ArmWorldPoint(world,joint.point+joint.rotation.Rotate(ArmVector(extent,0,0)));
+        const ArmVector v=tip-Center();
+        const float facing=(tip-ArmWorldPoint(world,joint.point)).x/extent;
+        if(now-c.tick>120)c.armed=false;
+        if(v.x>.055f)c.armed=true;
+        if(c.armed && v.x<=.012f && c.last.x>.012f){
+            const float t=(c.last.x-.012f)/(c.last.x-v.x);
+            const ArmVector hit=c.last+(v-c.last)*t;
+            const ArmVector travel=v-c.last;
+            if(facing<-.28f && travel.Dot(travel)<.0225f && hit.y*hit.y+hit.z*hit.z<.065f*.065f){
+                pending=true;sample=now;
+            }
+            c.armed=false;
+        }
+        c.last=v;c.tick=now;
+#ifdef C2VR_BELL_TRACE
+        if(now>=debug){
+            debug=now+80;
+            char msg[160];AppendTextFile("campaign_arms.txt",msg,sprintf(msg,"VRBell side=%d delta=%.3f,%.3f,%.3f facing=%.2f armed=%d tick=%I64u\n",side,v.x,v.y,v.z,facing,c.armed,now));
+        }
+#endif
+    }
+};
+static GouldDoorbell g_gouldBell;
+static struct PanelContact {
+    struct Contact {ArmVector last; ULONGLONG tick;bool armed;} hand[2];
+    ArmVector center;
+    int pending;
+    ULONGLONG sample;
+    bool nearby;
+    void Finger(int side,void* skeleton,const ULONG_PTR* table,const ArmJoint& wrist,const float* world,
+                const CampaignFingerJoints& pose,bool freeHand,DWORD input,ULONGLONG now){
+        if(!nearby)return;
+        Contact& c=hand[side];
+        const ArmFinger* bones=g_fingers[side][1];
+        if(!freeHand || (input&255)>64 || bones[0].id<0 || bones[1].id<0 || bones[2].id<0){c.armed=false;return;}
+        const int root=((ArmParentId)table[4])(skeleton,bones[0].id);
+        if(root<0){c.armed=false;return;}
+        ArmJoint index=root==g_palmBones[side][1].id ? g_palmBones[side][1].free :
+            g_campaignArms.bindPose[side][2].Inverse()* *((ArmGetJoint)table[11])(skeleton,root);
+        for(int i=0;i<3;i++)index=index*pose[1][i];
+        const float extent=min(.022f,max(.012f,bones[2].open.point.Length()*.8f));
+        const ArmJoint joint=wrist*index;
+        const ArmVector tip=ArmWorldPoint(world,joint.point+joint.rotation.Rotate(ArmVector(extent,0,0)));
+        const ArmVector v=tip-center;
+        const float radius=v.Length();
+        static const bool trace=strstr(GetCommandLineA(),"-vr-panel-test")!=NULL;
+        static ULONGLONG last;
+        if(trace && now-last>65){last=now;char msg[192];ArmVector dir=tip-ArmWorldPoint(world,joint.point);
+            int len=sprintf(msg,"Panel sample side=%d delta=%.3f,%.3f,%.3f dir=%.3f,%.3f,%.3f\n",side,v.x,v.y,v.z,dir.x,dir.y,dir.z);
+            AppendTextFile("campaign_arms.txt",msg,len);}
+        
+        if(now-c.tick>120)c.armed=false;
+        if(radius>.145f)c.armed=true;
+        if(c.armed && radius<.095f){
+            const ArmVector approach=v-c.last;
+            const ArmVector finger=tip-ArmWorldPoint(world,joint.point);
+            if(approach.Length()<.12f && approach.Dot(v)<0 && finger.Dot(v)<-.24f*extent*radius){
+                pending=side+1;sample=now;
+            }
+            c.armed=false;
+        }
+        c.last=v;c.tick=now;
+    }
+} g_panelContact;
+
+
 static bool ApplyCampaignArms(void* actorEntity, const float* base, const float* weapon, float weaponScale,
     bool inspecting, ULONGLONG now, ArmVector* leftPalmWorld = NULL, const ArmVector* leftGrabTarget = NULL,
-    bool combatGrab = false)
+    bool combatGrab = false, bool holdingMagazine = false, const ArmJoint* rightCostume = NULL)
 {
     if (!inspecting && !(g_riflePose.handFlags & 1))
         return ReportMenuArmPoseFailure("hand pose unavailable", now);
@@ -1713,31 +2412,46 @@ static bool ApplyCampaignArms(void* actorEntity, const float* base, const float*
     const bool armed = weapon != NULL;
     const WeaponGrip* grip = g_rifleSlot.grip;
     const bool support = armed && grip->support != WeaponSupportNone && g_riflePose.supportingItem == g_rifleSlot.id;
+    const bool rightAttached = armed && !(support && (g_riflePose.handFlags & g_freeRightHand));
     ArmVector palms[] = {
-        armed ? ArmWorldPoint(weapon, grip->right.point*weaponScale) :
+        rightAttached ? ArmWorldPoint(weapon, grip->right.point*weaponScale) :
             ArmWorldPoint(base, ArmVector(poses[4], poses[5], poses[6])),
         support ? ArmWorldPoint(weapon, (grip->left.point + grip->leftPalmOffset)*weaponScale) :
             ArmWorldPoint(base, ArmVector(poses[11], poses[12], poses[13]))
     };
+    const ArmVector sceneReach[2]={palms[1],palms[0]};
     if (leftGrabTarget) palms[1] = *leftGrabTarget;
+    if (rightCostume) palms[0] = rightCostume->point;
     const ArmRotation actorInWorld = ArmMatrixRotation(slotWorld);
     const ArmRotation rifleInActor = armed ? actorInWorld.Inverse() * ArmMatrixRotation(weapon) : ArmRotation();
     const ArmRotation trackingInActor = actorInWorld.Inverse() * ArmMatrixRotation(base);
-    const float rightSqueeze = max(armed ? 0.90f : 0.0f, (g_riflePose.gripLevels & 0xFFFFu) / 65535.0f);
+    const float rightSqueeze = max((rightAttached || rightCostume) ? 0.90f : 0.0f, (g_riflePose.gripLevels & 0xFFFFu) / 65535.0f);
     const bool holdingGrenade = (g_riflePose.handFlags & g_rifleHoldingGrenade) != 0;
+    const bool heldContact = !marine && (holdingMagazine || holdingGrenade);
     const float leftGripLimit = holdingGrenade ? 0.72f : 1.0f;
-    const float leftSqueeze = leftGrabTarget ? 0.72f : min(leftGripLimit, (g_riflePose.gripLevels >> 16) / 65535.0f);
+    const float leftSqueeze = holdingMagazine ? 0.92f : leftGrabTarget ? 0.72f :
+        min(leftGripLimit, (g_riflePose.gripLevels >> 16) / 65535.0f);
     const bool menuPointing = (g_riflePose.handFlags & g_rifleMenuPointing) != 0;
-    const bool salute = (g_riflePose.handFlags & g_rifleLeftSalute) && !support && !holdingGrenade &&
+    const bool salute = (g_riflePose.handFlags & g_rifleLeftSalute) && !support && !holdingGrenade && !holdingMagazine &&
         !menuPointing && !leftGrabTarget && !marine;
-    const CampaignFingerPose fingers = {rightSqueeze, leftSqueeze, armed, holdingGrenade, marine, menuPointing, leftGrabTarget != NULL,
-        salute, support ? grip->support : WeaponSupportNone, support ? g_rifleSlot.supportCurl : NULL,
+    const bool pinch = (g_riflePose.handFlags & g_rifleLeftPinch) && armed && g_rifleSlot.id &&
+        g_riflePose.scarabBoltGripItem == g_rifleSlot.id && !menuPointing && !support && !holdingGrenade &&
+        !holdingMagazine && !leftGrabTarget && !marine && !salute;
+    const CampaignFingerPose fingers = {rightSqueeze, leftSqueeze, rightAttached || rightCostume, holdingGrenade, marine, menuPointing, leftGrabTarget != NULL,
+        salute, holdingMagazine, pinch, support ? grip->support : WeaponSupportNone, support ? g_rifleSlot.supportCurl : NULL,
         {g_riflePose.fingerInputs[0], g_riflePose.fingerInputs[1]}};
 
     ArmJoint relative[2][3], clavicles[2], claviclesInModel[2], shoulders[2];
     ArmRotation rotations[2];
-    ArmVector solvedLeftPalm;
-    ArmJoint solvedLeft[2];
+    ArmVector pinchMid;
+    if (pinch) SolveCampaignFingers(1, fingers, g_campaignDrawPose.fingerJoints[1]);
+    const bool pinchReady = pinch && LeftPinchMidpoint(skeleton, table, g_campaignDrawPose.fingerJoints[1], pinchMid);
+    if (!pinchReady) g_gloveRail.tick = 0;
+    bool pinned = false;
+    ArmVector solvedLeftPalm, scenePalms[2];
+    ArmJoint lower[2][2];
+    ArmJoint* solvedLeft = lower[1];
+    ArmJoint* solvedRight = lower[0];
     float reach[2], elbowRoll[2], forearmRoll[2];
     for (int side = 0; side < 2; ++side)
     {
@@ -1754,25 +2468,50 @@ static bool ApplyCampaignArms(void* actorEntity, const float* base, const float*
             localShoulder.z = torso.shoulderHeight;
             shoulder = ArmWorldPoint(slotWorld, localShoulder);
         }
-        const bool freeHand = side == 0 ? !armed : !support;
+        const bool freeHand = side == 0 ? !(rightAttached || rightCostume) : !support;
         if (freeHand && !(side == 1 && leftGrabTarget)) palms[side] = LimitCampaignHandReach(side, shoulder, palms[side], now);
         else ResetCampaignHandContact(side);
         const ArmVector wristToPalm = freeHand ? g_campaignArms.wristToPalm[side] : g_campaignArms.weaponWristToPalm[side];
-        const ArmRotation gripAdjustment = side == 1 && !marine ? g_freeLeftWristPitch : ArmRotation();
-        rotations[side] = NormalizeArmRotation(freeHand
+        const ArmRotation gripAdjustment = !marine ? g_freeWristPitch : ArmRotation();
+        if (side == 0 && rightCostume)
+            rotations[side] = NormalizeArmRotation(actorInWorld.Inverse() * rightCostume->rotation);
+        else rotations[side] = NormalizeArmRotation(freeHand
             ? trackingInActor*hand*gripAdjustment*g_campaignArms.gripToWrist[side] :
             rifleInActor*(side == 0 ? grip->right.rotation : grip->left.rotation)*g_campaignArms.weaponWristBasis[side]);
         // A height-only fit keeps the original proportions. A reach reading refines the arm length.
+        if (side == 1 && pinchReady)
+        {
+            const ArmVector delta = rotations[side].Rotate(pinchMid - wristToPalm);
+            const ArmVector raw = ArmWorldPoint(slotWorld, ArmLocalPoint(slotWorld, palms[side]) + delta);
+            pinned = AttachGloveToSlider(weapon, weaponScale, now, raw);
+            if (pinned) palms[side] = ArmWorldPoint(slotWorld, ArmLocalPoint(slotWorld, g_gloveRail.point) - delta);
+        }
         const float stockReach = characterScale*(g_campaignArms.boneLength[side][0] + g_campaignArms.boneLength[side][1]);
         const float fit = measuredReach >= 30 && measuredReach <= 95 && stockReach > 0.16f ?
             max(0.86f, min(1.14f, measuredReach / (100.0f * stockReach))) : 1.0f;
         reach[side] = stockReach*fit;
+        float freeReachLimit = side == 1 && combatGrab ? 1.28f : 1.0f;
+        if (side == 1 && holdingMagazine && !(g_scarabReloadAmmo & g_manualReloadNova))
+        {
+            // Allow contact at the tracked hand near the other hand. Blend back to
+            // normal proportions at the shoulder. Keep environment collision intact.
+            float nearHands = (0.60f - (palms[1] - palms[0]).Length()) / 0.28f;
+            freeReachLimit += 0.52f * max(0.0f, min(1.0f, nearHands));
+        }
+        else if (side == 1 && freeHand && armed && !marine && !holdingGrenade && !leftGrabTarget &&
+            !menuPointing && !holdingMagazine && !combatGrab && g_rifleSlot.item == g_scarabReloadItem &&
+            (g_riflePose.handFlags & g_rifleScarabReload) && g_scarabReloadAmmo && !(g_scarabReloadAmmo & g_manualReloadNova))
+        {
+            freeReachLimit += 0.52f * (pinned ? 1.0f : ScarabGloveReach(base, weapon, hand, palms[1], characterScale, now));
+        }
+        if(freeHand && !menuPointing && !leftGrabTarget && !heldContact && g_riflePose.sceneryRequest)
+            freeReachLimit=max(freeReachLimit,1.f+.52f*g_sceneryEase[side]);
         if (!SolveCampaignArm(side, localShoulder, ArmLocalPoint(slotWorld, palms[side]),
-            rotations[side], wristToPalm, fit, freeHand, relative[side], side == 1 && combatGrab, drawYaw,
+            rotations[side], wristToPalm, fit, freeHand, relative[side], freeReachLimit, drawYaw,
             torso.fitHeight,
             torso.joint >= 0 ? &torso.model : NULL, clavicles[side], claviclesInModel[side], elbowRoll[side], forearmRoll[side],
-            side == 1 && leftPalmWorld ? &solvedLeftPalm : NULL,
-            side == 1 && g_interfaceEnabled ? solvedLeft : NULL, shoulders[side]))
+            &scenePalms[side],
+            lower[side], shoulders[side]))
             return false;
     }
 
@@ -1785,31 +2524,116 @@ static bool ApplyCampaignArms(void* actorEntity, const float* base, const float*
         for (int i = 0; i < 3; ++i)
             set(skeleton, g_campaignArms.joints[side][i], &relative[side][i]);
     }
-    if (leftPalmWorld) *leftPalmWorld = ArmWorldPoint(slotWorld, solvedLeftPalm);
+    ArmVector palmWorld;
+    solvedLeftPalm=scenePalms[1];
+    if (leftPalmWorld || heldContact) palmWorld = ArmWorldPoint(slotWorld, solvedLeftPalm);
+    if (leftPalmWorld) *leftPalmWorld = palmWorld;
+    CampaignGripContact contact;
+    const bool useContact = heldContact && CampaignHeldGripContact(base, palmWorld, holdingMagazine, holdingGrenade, contact);
     ArmVector menuPoints[kMenuHandPoints];
     bool menuHand = false;
-    // Keep the native animation for Marine fingers and the tested object poses.
+    if(g_rifleData && !menuPointing && !inspecting)
+    {
+        const ArmVector targets[2]={ArmWorldPoint(slotWorld,scenePalms[1]),ArmWorldPoint(slotWorld,scenePalms[0])};
+        const ArmRotation wrist[2]={actorInWorld*rotations[1],actorInWorld*rotations[0]};
+        UpdateSceneryHands(targets,sceneReach,wrist,(!support && !heldContact && !leftGrabTarget && !leftPalmWorld?1:0) |
+            (!rightAttached && !rightCostume ? 2 : 0),now);
+    }
+    // Marine fingers keep their native animation.
     if (!marine)
     {
         for (int side = 0; side < 2; ++side)
         {
-            SolveCampaignFingers(side, fingers, g_campaignDrawPose.fingerJoints[side]);
-            if (side == 1)
-                FitFreeLeftPalm(fingers, g_campaignDrawPose.fingerJoints[side]);
+            // Only consume a fit when the prop solver actually runs this frame.
+            const bool useSurface = g_rifleData && !menuPointing && !inspecting &&
+                g_riflePose.sceneryRequest && g_sceneAttachment[side].surface &&
+                (side==0 ? !rightAttached && !rightCostume : !support && !heldContact && !leftGrabTarget && !leftPalmWorld);
+            const CampaignFingerPose visual = AnimatedGlovePose(side, fingers,
+                useSurface ? g_sceneAttachment[side].amount : 0.0f);
+            if (!(side == 1 && pinch)) SolveCampaignFingers(side, visual, g_campaignDrawPose.fingerJoints[side]);
+            if (side == 0 && rightAttached)
+                PoseEquippedGloveThumb(visual.inputs[0], g_campaignDrawPose.fingerJoints[0]);
+            if (side == 0 && rightAttached && !holdingGrenade && g_rifleSlot.item == g_campaignThumbFlick.item)
+            {
+                // Blend from this frame's solved pose, never from the previous flick.
+                const float amount = g_campaignThumbFlick.Weight(g_rifleSlot.id, now);
+                if (amount > 0)
+                {
+                    static const float flex[3] = {-0.19f, -0.21f, 0.15f};
+                    for (int segment = 0; segment < 3; ++segment)
+                    {
+                        const ArmFinger& bone = g_fingers[0][0][segment];
+                        if (bone.id < 0 || bone.curlAxis.Dot(bone.curlAxis) < 0.9f) continue;
+                        ArmJoint& joint = g_campaignDrawPose.fingerJoints[0][0][segment];
+                        joint.rotation = NormalizeArmRotation(BlendFingerRotation(joint.rotation,
+                            bone.open.rotation, amount * 0.32f) * ArmAxisRotation(bone.curlAxis, flex[segment]*amount));
+                    }
+                }
+            }
+            FitFreePalm(side, visual, g_campaignDrawPose.fingerJoints[side]);
+            if (side == 1 && useContact)
+            {
+                const ArmJoint& wrist = solvedLeft[1];
+                const ArmJoint wristWorld(NormalizeArmRotation(actorInWorld * wrist.rotation),
+                    ArmWorldPoint(slotWorld, wrist.point));
+                const float handScale = ArmVector(slotWorld[0], slotWorld[4], slotWorld[8]).Length();
+                LimitCampaignHeldFingers(skeleton, table, fingers, contact, wristWorld, handScale,
+                    g_campaignDrawPose.fingerJoints[side], now);
+            }
+            if (useSurface)
+                FitHeldScenery(side,skeleton,table,ArmVector(slotWorld[0],slotWorld[4],slotWorld[8]).Length(),
+                    fingers,g_campaignDrawPose.fingerJoints[side]);
+            if (side == 0 && rightAttached)
+                CurlRightLowerDigits((g_riflePose.gripLevels & 0xFFFFu) / 65535.0f, g_campaignDrawPose.fingerJoints[0]);
+            if(g_gouldBell.nearby)
+                g_gouldBell.Finger(side,skeleton,table,side==0?solvedRight[1]:solvedLeft[1],slotWorld,
+                    g_campaignDrawPose.fingerJoints[side],!menuPointing && !inspecting && !useSurface &&
+                    (side==0 ? !rightAttached && !rightCostume : !pinch && !support && !heldContact &&
+                     !leftGrabTarget && !leftPalmWorld && !holdingGrenade && !holdingMagazine && !combatGrab),
+                    visual.inputs[side],now);
+            if(g_panelContact.nearby)
+                g_panelContact.Finger(side,skeleton,table,side==0?solvedRight[1]:solvedLeft[1],slotWorld,
+                    g_campaignDrawPose.fingerJoints[side],!menuPointing && !inspecting && !useSurface &&
+                    (side==0 ? !rightAttached && !rightCostume : !pinch && !support && !heldContact &&
+                     !leftGrabTarget && !leftPalmWorld && !holdingGrenade && !holdingMagazine && !combatGrab),
+                    visual.inputs[side],now);
             ApplyCampaignFingers(side, skeleton, set, fingers, g_campaignDrawPose.fingerJoints[side]);
         }
         if (!support && !holdingGrenade && !leftGrabTarget)
             menuHand = PublishCampaignMenuHand(skeleton, table, g_campaignDrawPose.fingerJoints[1], characterScale, now, menuPoints);
     }
+    if (pinned && g_interfaceEnabled && menuHand)
+    {
+        static ULONGLONG nextPinch;
+        if (now >= nextPinch)
+        {
+            nextPinch = now + 90;
+            const ArmJoint& wrist = solvedLeft[1];
+            const ArmVector mid = (menuPoints[4] + menuPoints[8]) * 0.5f;
+            const ArmVector actual = ArmWorldPoint(slotWorld, wrist.point + wrist.rotation.Rotate(mid));
+            char line[144];
+            AppendTextFile("campaign_arms.txt", line, sprintf(line,
+                "Glove pinch tick=%I64u visual=%.3f errorMm=%.2f squeeze=%.2f\n",
+                now, g_gloveRail.fraction, (actual - g_gloveRail.point).Length() * 1000, leftSqueeze));
+        }
+    }
     if (g_interfaceEnabled && TryAcquireSRWLockExclusive(&g_forearmLock))
     {
-        // Transfer the back-of-hand normal from the bind pose into the solved forearm bone.
-        const ArmJoint* bind = g_campaignArms.bindPose[1];
+        // Publish the inner forearm mount after the arm solve.
         const ArmVector dorsalAtWrist = g_campaignArms.gripToWrist[1].Inverse().Rotate(ArmVector(-1,0,0));
-        const ArmVector dorsalInLower = bind[1].rotation.Inverse().Rotate(bind[2].rotation.Rotate(dorsalAtWrist));
         g_forearmWorld.elbow = ArmWorldPoint(slotWorld, solvedLeft[0].point);
         g_forearmWorld.wrist = ArmWorldPoint(slotWorld, solvedLeft[1].point);
-        g_forearmWorld.dorsal = actorInWorld.Rotate(solvedLeft[0].rotation.Rotate(dorsalInLower));
+        const ArmVector gloveBack = solvedLeft[1].rotation.Rotate(dorsalAtWrist);
+        // Capture the grip's mounting angle once. Roll with the sleeve bone
+        // thereafter, even if the rifle changes the glove's orientation.
+        static DWORD cuffItem;
+        static ArmVector sleeveLocal;
+        const DWORD held = support && grip->support == WeaponSupportForegrip ? g_rifleSlot.id : 0;
+        if (held && (held != cuffItem || now - g_forearmWorld.tick > 250))
+            sleeveLocal = solvedLeft[0].rotation.Inverse().Rotate(gloveBack);
+        cuffItem = held;
+        const ArmVector sleeveBack = held ? solvedLeft[0].rotation.Rotate(sleeveLocal) : gloveBack;
+        g_forearmWorld.dorsal = actorInWorld.Rotate(sleeveBack);
         g_forearmWorld.radius = 0.032f * characterScale;
         g_forearmWorld.tick = now;
         g_forearmWorld.menuHandScale = menuHand ? characterScale : 0.0f;
@@ -1835,10 +2659,12 @@ static bool ApplyCampaignArms(void* actorEntity, const float* base, const float*
     }
     g_campaignDrawPose.skeleton = skeleton;
     g_campaignDrawPose.tick = now;
+    g_campaignDrawPose.solvedRightWrist = solvedRight[1];
     g_campaignDrawPose.torso = torso;
     memcpy(g_campaignDrawPose.clavicle, claviclesInModel, sizeof(claviclesInModel));
     memcpy(g_campaignDrawPose.arms, relative, sizeof(relative));
     memcpy(g_campaignDrawPose.shoulders, shoulders, sizeof(shoulders));
+    memcpy(g_campaignDrawPose.lower, lower, sizeof(lower));
     memcpy(g_campaignDrawPose.palmTarget, palms, sizeof(palms));
     memcpy(g_campaignDrawPose.world, slotWorld, sizeof(g_campaignDrawPose.world));
     g_campaignDrawPose.fingers = fingers;
@@ -1855,7 +2681,7 @@ static bool ApplyCampaignArms(void* actorEntity, const float* base, const float*
         const ArmJoint& rightHand = *current(skeleton, g_campaignArms.joints[0][2]);
         const ArmJoint& leftHand = *current(skeleton, g_campaignArms.joints[1][2]);
         const ArmVector visiblePalm = ArmWorldPoint(slotWorld, rightHand.point +
-            rightHand.rotation.Rotate(armed ? g_campaignArms.weaponWristToPalm[0] : g_campaignArms.wristToPalm[0]));
+            rightHand.rotation.Rotate(rightAttached ? g_campaignArms.weaponWristToPalm[0] : g_campaignArms.wristToPalm[0]));
         const ArmVector leftPalm = ArmWorldPoint(slotWorld, leftHand.point +
             leftHand.rotation.Rotate(support ? g_campaignArms.weaponWristToPalm[1] : g_campaignArms.wristToPalm[1]));
         const float leftAlignment = (float)fabs(leftHand.rotation.axis.Dot(rotations[1].axis) + leftHand.rotation.w*rotations[1].w);
@@ -1870,3 +2696,5 @@ static bool ApplyCampaignArms(void* actorEntity, const float* base, const float*
     }
     return true;
 }
+
+

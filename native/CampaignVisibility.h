@@ -4,6 +4,39 @@ static HANDLE g_cullEyeMutex;
 static const void* g_cullEyeData;
 static ULONGLONG g_nextCullOpen;
 static ULONGLONG g_nextCullLog;
+// World-stable gunner reference for head steering. Never modify driver views.
+static bool IsGarageTurret();
+static volatile LONG64 garageAim;
+static bool GarageBase(float* base,ULONGLONG sample)
+{
+    static ULONGLONG entered,last;
+    static float home[12];
+    if(!IsGarageTurret()){entered=last=0;InterlockedExchange64(&garageAim,0);return false;}
+    if(!last || sample<last || sample-last>250)entered=sample;
+    last=sample;
+    // Let the stock entry camera blend finish. Keep the turret from turning the user's head twice.
+    if(sample-entered<850){memcpy(home,base,sizeof(home));return false;}
+    for(int i=0;i<12;++i)if(i%4!=3)base[i]=home[i];
+    return true;
+}
+static void GarageFollow(const float* camera,const float* eye,ULONGLONG tick)
+{
+    float yaw=(float)atan2(eye[1]*camera[5]-eye[5]*camera[1],eye[1]*camera[1]+eye[5]*camera[5]);
+    float pitch=(float)(asin(max(-1.f,min(1.f,eye[9])))-asin(max(-1.f,min(1.f,camera[9]))));
+    auto axis=[](float error)->SHORT {
+        if(!(fabs(error)>.012f))return 0;
+        return (SHORT)((error>0?1:-1)*32767.f*min(.98f,.36f+fabs(error)*5.4f));
+    };
+    SHORT x=axis(yaw),y=axis(pitch);
+    InterlockedExchange64(&garageAim,((LONG64)(DWORD)tick<<32)|((DWORD)(WORD)y<<16)|(WORD)x);
+    static ULONGLONG next;
+    if(tick>=next){
+        char msg[160];AppendTextFile("quest_movement.txt",msg,sprintf(msg,"Garage tick=%I64u yaw=%.3f pitch=%.3f axes=%d,%d\n",tick,yaw,pitch,x,y));
+        next=tick+180;
+    }
+}
+
+
 static bool QuestZoomRecentlyHeld();
 static void ApplyCampaignFiringHeading(float* camera);
 static bool GetCampaignScopeCamera(float* camera, float& zoomScale, float apertureTangent = 0.0f);
@@ -212,24 +245,21 @@ static void StabilizeCampaignSequenceCamera(float* camera, bool scripted)
 {
     if (scripted && ReadCampaignTrackedSequenceView(camera)) return;
     static bool active;
-    static ULONGLONG last;
-    static float yaw, position[3], previousRaw[3];
+    
+    static float yaw;
     static ULONGLONG regularSince, lastRegular;
     static float regularYaw;
     const ULONGLONG now = GetTickCount64();
     if (!scripted)
     {
         active = false;
-        last = 0;
+        
         if (!lastRegular || now - lastRegular > 350) regularSince = now;
         lastRegular = now;
         regularYaw = (float)atan2(camera[1], camera[5]);
         return;
     }
 
-    const float delta[] = {camera[3] - position[0], camera[7] - position[1], camera[11] - position[2]};
-    const float rawMotion[] = {camera[3] - previousRaw[0], camera[7] - previousRaw[1], camera[11] - previousRaw[2]};
-    const float cutDistance = rawMotion[0]*rawMotion[0] + rawMotion[1]*rawMotion[1] + rawMotion[2]*rawMotion[2];
     if (!active)
     {
         yaw = lastRegular && now - lastRegular < 200 && now - regularSince > 350 ?
@@ -237,34 +267,11 @@ static void StabilizeCampaignSequenceCamera(float* camera, bool scripted)
         lastRegular = regularSince = 0;
         active = true;
     }
-    if (!last || now - last > 400 || cutDistance > 4.0f)
-    {
-        // A camera cut can move to another part of the scene without turning the headset.
-        position[0] = camera[3]; position[1] = camera[7]; position[2] = camera[11];
-    }
-    else
-    {
-        // Let the authored path carry the viewer, with small body sway held inside a dead zone.
-        for (int axis = 0; axis < 3; ++axis)
-        {
-            const float deadZone = axis == 2 ? 0.085f : 0.045f;
-            const float excess = max(0.0f, (float)fabs(delta[axis]) - deadZone);
-            const float blend = 1.0f - (float)exp(-(double)(now - last) / (axis == 2 ? 300.0 : 210.0));
-            position[axis] += (delta[axis] < 0 ? -excess : excess) * blend;
-        }
-    }
-    last = now;
     const float sine = (float)sin(yaw), cosine = (float)cos(yaw);
     camera[0] = cosine; camera[1] = sine; camera[2] = 0;
     camera[4] = -sine; camera[5] = cosine; camera[6] = 0;
     camera[8] = 0; camera[9] = 0; camera[10] = 1;
-    for (int axis = 0; axis < 3; ++axis)
-    {
-        previousRaw[axis] = camera[axis*4 + 3];
-        camera[axis*4 + 3] = position[axis];
-    }
 }
-
 
 // This is the part of the SDK camera changed by the lens and visibility updates.
 static const unsigned int kCampaignFrustumFloats = 0x1F8 / sizeof(float);
@@ -392,6 +399,7 @@ static void UpdateCampaignVisibility(float* camera)
             GetCampaignScopeCamera(scopeCamera, zoomScale);
         scope = UseWeaponLensFrame(opticTick, packet.key, magnifying);
     }
+    const bool garage=vehicle && !scope && GarageBase(standingCamera,packet.tick);
     if (scope) memcpy(standingCamera, scopeCamera, sizeof(standingCamera));
     else if (magnifying || mountedOptic) zoomScale = 1.0f;
     memcpy(leftEye, standingCamera, sizeof(leftEye));
@@ -404,6 +412,7 @@ static void UpdateCampaignVisibility(float* camera)
         ApplyRendererEye(leftEye, packet.eyes[0]);
         ApplyRendererEye(rightEye, packet.eyes[1]);
     }
+    if(garage)GarageFollow(camera,leftEye,packet.tick);
     memcpy(center, leftEye, sizeof(center));
     for (int row = 0; row < 12; row += 4)
         center[row + 3] = (leftEye[row + 3] + rightEye[row + 3]) * 0.5f;
@@ -465,3 +474,4 @@ static void StopCampaignVisibility()
     if (g_cullEyeMap) CloseHandle(g_cullEyeMap);
     if (g_cullEyeMutex) CloseHandle(g_cullEyeMutex);
 }
+

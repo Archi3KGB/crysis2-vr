@@ -1,4 +1,4 @@
-#include "StereoFrameShare.h"
+﻿#include "StereoFrameShare.h"
 typedef HRESULT (STDMETHODCALLTYPE* StereoPresentFn)(void*, UINT, UINT);
 static StereoPresentFn g_stereoPresentOriginal;
 static PVOID volatile* g_stereoPresentSlot;
@@ -9,7 +9,44 @@ static volatile LONG g_presentPairs;
 static ULONGLONG g_lastPresentProbe;
 static volatile LONG g_firstPresentLogged;
 
+extern "C" void AAControl(void*,bool,bool);
+namespace resize12 {static DWORD renderThread;}
+static UINT g_aaWidth,g_aaHeight,g_aaResizeFrames;
+extern "C" void AAResize(UINT w,UINT h){
+    resize12::renderThread=GetCurrentThreadId();
+    g_aaWidth=w;g_aaHeight=h;g_aaResizeFrames=18;
+    PauseDisplaySize request={w,h}; ApplyPauseDisplaySize(request);
+}
 #include "PreparedSceneRender.h"
+
+// Retail DX11 can see new depth and old eye targets for one frame after a
+// display change. Ask the engine to refresh the entire pair before drawing.
+static void SynchronizeNativeTargets(void* renderer)
+{
+    if(!g_aaResizeFrames || renderer!=g_stereoPresentRenderer || !g_sharedSceneActive)return;
+    --g_aaResizeFrames;
+    unsigned char* m=g_stereoPresentModule;
+    static const unsigned char check[]={0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x74,0x24,0x10,0x57,0x48,0x83,0xEC,0x20};
+    static const unsigned char create[]={0xE8,0x02,0xF6,0xFF,0xFF,0x83,0x7F,0x10,0x00};
+    if(!m || memcmp(m+0xecfd0,check,sizeof(check)) || memcmp(m+0xed0c9,create,sizeof(create)))return;
+    unsigned char* stereo=*(unsigned char**)((unsigned char*)renderer+0x10bd8);
+    if(!stereo||*(void**)(stereo+8)!=renderer||!*(int*)(stereo+0x10)||!*(int*)(stereo+0x18))return;
+    typedef int (*Dimension)(void*);
+    void** vt=*(void***)renderer;
+    const UINT w=((Dimension)vt[0x1f0/8])(renderer),h=((Dimension)vt[0x1e8/8])(renderer);
+    if(w!=g_aaWidth||h!=g_aaHeight)return;
+    void* left=*(void**)(stereo+0x28);
+    void* right=*(void**)(stereo+0x30);
+    if(!left || !right || left!=*(void**)(m+0x3d7cf8)||right!=*(void**)(m+0x3d7d00))return;
+    void** tex=*(void***)left;
+    int x=((Dimension)tex[5])(left),y=((Dimension)tex[6])(left);
+    g_aaResizeFrames=0;
+    if((UINT)x==w && (UINT)y==h)return;
+    typedef void (*RefreshStereo)(void*,int,int);
+    ((RefreshStereo)(m+0xecfd0))(stereo,*(int*)(stereo+0x18),*(int*)(stereo+0x1c));
+    char msg[126];int n=sprintf(msg,"Stereo targets refreshed %dx%d to %ux%u before scene.\n",x,y,w,h);
+    AppendTextFile("prepared-scene.txt",msg,n);
+}
 
 static bool ObserveDualCameraPresent(void* chain);
 static void PollRenderLabCVars();
@@ -80,6 +117,7 @@ static HRESULT STDMETHODCALLTYPE ObserveStereoPresent(void* swapChain, UINT inte
                 PublishSharedSceneFrame(swapChain, true, eyeKey,
                     InterlockedCompareExchange64(g_eyeSlotTick + slot, 0, 0), g_eyeForearm[slot]);
             }
+            if (g_stereoFrameContext) AAControl(g_stereoFrameContext,!flat,eyeKey!=0);
             g_completedEyeTick = 0;
             return g_stereoPresentOriginal(swapChain, interval, flags);
         }
@@ -125,7 +163,11 @@ static void StartStereoPresentProbe(bool copyFrames)
         !SafePeek((void*)(vtable + 0x40), &original) || !original) return;
     MEMORY_BASIC_INFORMATION memory;
     if (!VirtualQuery((void*)original, &memory, sizeof(memory)) ||
-        memory.AllocationBase != GetModuleHandleA("dxgi.dll")) return;
+        (memory.AllocationBase != GetModuleHandleA("dxgi.dll")
+#ifdef AA_RENDERDOC
+         && memory.AllocationBase != GetModuleHandleA("renderdoc.dll")
+#endif
+         )) return;
 
     PVOID volatile* slot = (PVOID volatile*)(vtable + 0x40);
     g_stereoFrameCopy = copyFrames;
@@ -159,4 +201,3 @@ static void StopStereoPresentProbe()
     g_stereoPresentSlot = NULL;
     CloseStereoFrame();
 }
-

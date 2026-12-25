@@ -71,13 +71,17 @@ internal static unsafe partial class Program
                 menuDepthPainter.UploadArt(weaponArt);
                 for (int eye = 0; eye < 2; eye++)
                 {
-                    var texture = maskedMenu[eye] ??= new VrQuadTexture(instance, session, context, Width, Height);
-                    texture.CopyFromGpu(menuDepthPainter.Draw(scene.View, eyes[eye].Pose,
-                        eye == 0 ? depth.Left : depth.Right, eye, Sections, pointer));
+                    var gpu = menuDepthPainter.Draw(scene.View, eyes[eye].Pose,
+                        eye == 0 ? depth.Left : depth.Right, eye, Sections, pointer);
+                    VrQuadTexture texture = null;
+                    if(!nativePimax){
+                        texture = maskedMenu[eye] ??= new VrQuadTexture(instance, session, context, Width, Height);
+                        texture.CopyFromGpu(gpu);
+                    }
                     for (int section = 0; section < sectionCount; section++)
                     {
                         int layer = eye * sectionCount + section;
-                        layers[layer] = PlaceSection(space, sections[section], texture);
+                        layers[layer] = nativePimax ? PlaceTile(space,section,eye,null,gpu) : PlaceSection(space, sections[section], texture);
                         layers[layer].Eye = eye + 1;
                     }
                 }

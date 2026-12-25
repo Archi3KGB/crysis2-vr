@@ -42,7 +42,9 @@ internal static unsafe partial class Program
 
     private readonly record struct FoldedMenu(MenuPlane Left, MenuPlane Right)
     {
-        public static FoldedMenu Create(Pose anchor, int fold, float width, float height, long elapsed, bool flat = false)
+        public bool Single => Right.Pixels == 0;
+
+        public static FoldedMenu Create(Pose anchor, int fold, float width, float height, long elapsed, bool flat = false, bool single = false)
         {
             float remaining = 1 - Math.Clamp(elapsed / 250f, 0, 1);
             float ease = remaining * remaining * remaining;
@@ -51,6 +53,8 @@ internal static unsafe partial class Program
             Vector3 seam = new Vector3(anchor.X, anchor.Y, anchor.Z) + Vector3.Transform(
                 new Vector3((fold - VrMenuSurface.Width * 0.5f) * meters, 0, -0.065f * ease), orientation);
             float planeHeight = height * (1 - 0.07f * ease);
+            if (single)
+                return new(Bend(seam, orientation, 0, VrMenuSurface.Width, 0, fold, meters, planeHeight), default);
             return new(Bend(seam, orientation, 0, fold, flat ? 0 : -2, fold, meters, planeHeight),
                 Bend(seam, orientation, fold, VrMenuSurface.Width - fold, flat ? 0 : -8 - 6 * ease, fold, meters, planeHeight));
         }
@@ -69,6 +73,7 @@ internal static unsafe partial class Program
         public (Vector2 Point, Pose Cursor)? Hit(Pose ray)
         {
             var left = PointAtPanel(Left.Pose, ray, Left.Width, Left.Height, out float leftDistance);
+            if (Single) return left is Vector2 point ? Hit(Left, point) : null;
             var right = PointAtPanel(Right.Pose, ray, Right.Width, Right.Height, out float rightDistance);
             if (right is Vector2 r && rightDistance < leftDistance) return Hit(Right, r);
             return left is Vector2 l ? Hit(Left, l) : null;
@@ -80,7 +85,7 @@ internal static unsafe partial class Program
         public Pose AimAt(Vector2 logical)
         {
             float x = logical.X * VrMenuSurface.Width;
-            var pane = x < Right.First ? Left : Right;
+            var pane = Single || x < Right.First ? Left : Right;
             return pane.Point(new((x - pane.First) / pane.Pixels, logical.Y), 0.65f);
         }
     }

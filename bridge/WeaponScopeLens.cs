@@ -7,6 +7,7 @@ internal static unsafe partial class Program
     private sealed class WeaponScopeLens : IDisposable
     {
         private readonly uint pixels;
+        private uint xrFormat;
         private readonly nint instance, chain;
         private readonly SwapImage[] images;
         private readonly SceneSharpening filter;
@@ -26,9 +27,10 @@ internal static unsafe partial class Program
             if (format == 0) throw new InvalidOperationException("No RGBA format for the weapon lens.");
             SwapchainInfo info = new()
             {
-                Type = 9, Usage = 0x10, Format = format, Samples = 1,
+                Type = 9, Usage = ImageUsage, Format = format, Samples = 1,
                 Width = pixels, Height = pixels, Faces = 1, ArraySize = 1, Mips = 1
             };
+            xrFormat=(uint)format;
             Check(xrCreateSwapchain(session, &info, out chain), "Create scope lens swapchain", instance);
             try
             {
@@ -43,7 +45,7 @@ internal static unsafe partial class Program
             }
             catch
             {
-                xrDestroySwapchain(chain);
+                mixer?.Forget(chain); xrDestroySwapchain(chain);
                 throw;
             }
         }
@@ -54,7 +56,7 @@ internal static unsafe partial class Program
             Check(xrAcquireSwapchainImage(chain, &acquire, out uint index), "Acquire magnified scope image", instance);
             WaitImage wait = new() { Type = 56, Timeout = long.MaxValue };
             Check(xrWaitSwapchainImage(chain, &wait), "Wait for magnified scope image", instance);
-            try { filter.CopySharpened(images[index].Texture, crop); }
+            try { filter.CopySharpened(images[index].Texture, crop); mixer?.Keep(chain,images[index].Texture,xrFormat); }
             finally
             {
                 FrameInfo release = new() { Type = 57 };
@@ -81,7 +83,7 @@ internal static unsafe partial class Program
         public void Dispose()
         {
             filter.Dispose();
-            xrDestroySwapchain(chain);
+            mixer?.Forget(chain); xrDestroySwapchain(chain);
         }
     }
 
@@ -140,12 +142,12 @@ internal static unsafe partial class Program
             for (int x = 0; x < size; ++x)
             {
                 float radius = MathF.Sqrt((x - center) * (x - center) + (y - center) * (y - center));
-                float core = Math.Clamp(7f - radius, 0, 1);
-                float hotCenter = Math.Clamp(1.2f - radius / 4.0f, 0, 1);
-                float glow = Math.Clamp((14f - radius) / 6f, 0, 1);
-                int alpha = (int)(255 * MathF.Max(core, 0.98f * glow));
-                int green = 5 + (int)(30 * core + 149 * hotCenter);
-                int blue = 4 + (int)(20 * core + 121 * hotCenter);
+                // A broad warm center survives downsampling to a few headset pixels.
+                float hot = Math.Clamp((6f - radius) / 2.5f, 0f, 1f);
+                float glow = Math.Clamp((16f - radius) / 9f, 0f, 1f);
+                int alpha = (int)MathF.Round(255f * glow * glow);
+                int green = 22 + (int)(226 * hot);
+                int blue = 12 + (int)(202 * hot);
                 dot.SetPixel(x, y, Color.FromArgb(alpha, 255, green, blue));
             }
         }
@@ -166,19 +168,31 @@ internal static unsafe partial class Program
         Vector3 toGlass = glass - viewer;
         float depth = Vector3.Dot(toGlass, forward);
 
-        // Project one virtual aim point through each eye onto the real window.
-        // This reproduces the stereo disparity of a distant reticle.
-        const float opticalDistance = 10f;
-        Vector3 sightRay = toGlass + opticalDistance * forward;
-        Vector3 dot = viewer + sightRay * (depth / (depth + opticalDistance));
+        // Intersect this eye's line to the shared game prediction with the glass.
+        // Project the relative vector with the latest pose, including weapon roll.
+        Vector3 target = mount.ReflexTarget;
+        if (mount.Kind != 3 || !float.IsFinite(target.LengthSquared()) ||
+            target.Z is not (< 0f and >= -3010f)) return false;
+        Vector3 sightRay = toGlass + Vector3.Transform(target, rotation);
+        Vector3 dot = viewer + sightRay * (depth / (depth - target.Z));
         Vector3 offset = dot - glass;
-        extent = depth * 0.0060f;
+        extent = depth * 0.0096f;
 
-        // Ratios from the EoTech model's clear window, with an inset for its bevel.
-        if (MathF.Abs(Vector3.Dot(offset, right)) + extent / 2 > mount.Diameter * 0.38f ||
-            MathF.Abs(Vector3.Dot(offset, up)) + extent / 2 > mount.Diameter * 0.25f)
+        // Clip the center, not the outer transparent glow. Ratios from the EoTech model's clear window, with an inset for its bevel.
+        if (MathF.Abs(Vector3.Dot(offset, right)) > mount.Diameter * 0.38f ||
+            MathF.Abs(Vector3.Dot(offset, up)) > mount.Diameter * 0.25f)
             return false;
 
+        // The engine narrows both eye frusta on zoom. OpenXR quad layers remain unzoomed.
+        // Clip against the real sight window first, then project the ray through the rendered lens.
+        if(mount.ViewScale is >=0.1f and <1f){
+            var q = new Quaternion(eye.Qx,eye.Qy,eye.Qz,eye.Qw);
+            if(q.LengthSquared() is not (>=0.9f and <=1.1f))return false;
+            var axis=Vector3.Transform(-Vector3.UnitZ,Quaternion.Normalize(q));
+            var ray=dot-viewer;
+            var axial=axis*Vector3.Dot(axis,ray);
+            dot=viewer+axial+(ray-axial)/mount.ViewScale;
+        }
         placement.X = dot.X;
         placement.Y = dot.Y;
         placement.Z = dot.Z;
@@ -204,3 +218,4 @@ internal static unsafe partial class Program
         return true;
     }
 }
+
